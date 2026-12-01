@@ -347,6 +347,40 @@ body,select,input,option,div,span,h1,h2,h3,h4,p,button,textarea{font-family:'72 
 /* ===== SINCRONIZAÇÃO EM REDE LOCAL COM O SERVIDOR ===== */
 let _syncing = false;
 let _lastServerUpdated = null;
+let _hasPendingLocalSync = false;
+
+function normalizeTombstoneList(list) {
+  const map = new Map();
+  (Array.isArray(list) ? list : []).forEach(item => {
+    const id = typeof item === 'string' ? item : item && item.id;
+    if (!id) return;
+    const deletedAt = (typeof item === 'object' && item.deletedAt) ? item.deletedAt : new Date(0).toISOString();
+    const prev = map.get(id);
+    if (!prev || new Date(deletedAt).getTime() >= new Date(prev.deletedAt).getTime()) {
+      map.set(id, { id, deletedAt });
+    }
+  });
+  return Array.from(map.values());
+}
+
+function isDeletedByTombstone(id, updatedAt, tombMap) {
+  if (!id || !tombMap.has(id)) return false;
+  const delTime = new Date(tombMap.get(id)).getTime();
+  const itemTime = updatedAt ? new Date(updatedAt).getTime() : 0;
+  return itemTime <= delTime;
+}
+
+function recordLocalTombstone(storageKey, id, deletedAt = new Date().toISOString()) {
+  const list = normalizeTombstoneList(load(storageKey));
+  const filtered = list.filter(x => x.id !== id);
+  filtered.push({ id, deletedAt });
+  save(storageKey, filtered);
+}
+
+function clearLocalTombstone(storageKey, id) {
+  const list = normalizeTombstoneList(load(storageKey)).filter(x => x.id !== id);
+  save(storageKey, list);
+}
 
 function setServerStatus(online, countTrips, countReports) {
   const badge = $('server-status-badge');
@@ -375,71 +409,87 @@ async function syncFromServer(force = false) {
     const data = await res.json();
     setServerStatus(true, (data.trips || []).length, (data.reports || []).length);
 
-    if (force || !_lastServerUpdated || data.lastUpdated !== _lastServerUpdated) {
+    if (force || _hasPendingLocalSync || !_lastServerUpdated || data.lastUpdated !== _lastServerUpdated) {
       _lastServerUpdated = data.lastUpdated;
       const localTrips = load(KEY_TRIPS);
       const localReports = load(KEY_REPORTS);
+      const localDeletedTrips = normalizeTombstoneList(load(KEY_DELETED_TRIPS));
+      const localDeletedReports = normalizeTombstoneList(load(KEY_DELETED_REPORTS));
+      const serverDeletedTrips = normalizeTombstoneList(data.deletedTrips);
+      const serverDeletedReports = normalizeTombstoneList(data.deletedReports);
 
-      // Sincroniza e mescla viagens (NUNCA apaga viagens locais)
+      // Mescla tombstones locais e do servidor para que exclusões nunca voltem em nenhum navegador
+      const mergedDeletedTrips = normalizeTombstoneList([...serverDeletedTrips, ...localDeletedTrips]);
+      const mergedDeletedReports = normalizeTombstoneList([...serverDeletedReports, ...localDeletedReports]);
+      save(KEY_DELETED_TRIPS, mergedDeletedTrips);
+      save(KEY_DELETED_REPORTS, mergedDeletedReports);
+
+      const deletedTripMap = new Map(mergedDeletedTrips.map(d => [d.id, d.deletedAt]));
+      const deletedReportMap = new Map(mergedDeletedReports.map(d => [d.id, d.deletedAt]));
+
       const serverTrips = Array.isArray(data.trips) ? data.trips : [];
       const tripMap = new Map();
 
-      // 1. Viagens do servidor
+      // 1. Viagens do servidor (exceto as excluídas por tombstone)
       serverTrips.forEach(t => {
-        if (t && t.id) tripMap.set(t.id, { ...t });
+        if (t && t.id && !isDeletedByTombstone(t.id, t.updatedAt, deletedTripMap)) {
+          tripMap.set(t.id, { ...t });
+        }
       });
 
-      // 2. Mescla viagens locais (preserva se nova ou mais recente)
-      let needsPushTrips = false;
+      // 2. Mescla viagens locais (apenas novas ou mais recentes que não estejam excluídas)
+      const tripsToPush = [];
       localTrips.forEach(lt => {
         if (!lt || !lt.id) return;
+        if (isDeletedByTombstone(lt.id, lt.updatedAt, deletedTripMap)) return;
         const st = tripMap.get(lt.id);
         if (!st) {
           tripMap.set(lt.id, lt);
-          needsPushTrips = true;
+          tripsToPush.push(lt);
         } else {
           const lTime = new Date(lt.updatedAt || lt.startDate || 0).getTime();
           const sTime = new Date(st.updatedAt || st.startDate || 0).getTime();
           if (lTime > sTime) {
-            tripMap.set(lt.id, { ...st, ...lt });
-            needsPushTrips = true;
+            const merged = { ...st, ...lt };
+            tripMap.set(lt.id, merged);
+            tripsToPush.push(merged);
           }
         }
       });
 
       trips = Array.from(tripMap.values());
       save(KEY_TRIPS, trips);
-      if (needsPushTrips) {
-        syncTripsToServer(trips);
-      }
 
       // Mesclagem robusta de relatórios
       const serverReports = Array.isArray(data.reports) ? data.reports : [];
       const reportMap = new Map();
       const validTripIds = new Set(trips.map(t => t.id));
 
-      // 1. Inclui relatórios do servidor (apenas se a viagem existir)
+      // 1. Inclui relatórios do servidor (apenas se a viagem existir e não tiver tombstone)
       serverReports.forEach(r => {
         const k = r.tripId || r.id;
-        if (k && validTripIds.has(k)) reportMap.set(k, { ...r, id: k, tripId: k });
+        if (k && validTripIds.has(k) && !isDeletedByTombstone(k, r.updatedAt, deletedReportMap)) {
+          reportMap.set(k, { ...r, id: k, tripId: k });
+        }
       });
 
-      // 2. Mescla relatórios locais (se a viagem foi excluída, descarta o relatório órfão)
-      let needsPushToServer = false;
+      // 2. Mescla relatórios locais (descarta órfãos e excluídos)
+      const reportsToPush = [];
       localReports.forEach(lr => {
         const k = lr.tripId || lr.id;
         if (!k || !validTripIds.has(k)) return;
+        if (isDeletedByTombstone(k, lr.updatedAt, deletedReportMap)) return;
         const cleanLR = { ...lr, id: k, tripId: k };
         const sr = reportMap.get(k);
         if (!sr) {
           reportMap.set(k, cleanLR);
-          needsPushToServer = true;
+          reportsToPush.push(cleanLR);
         } else {
           const lTime = new Date(cleanLR.updatedAt || 0).getTime();
           const sTime = new Date(sr.updatedAt || 0).getTime();
           if (lTime > sTime) {
             reportMap.set(k, cleanLR);
-            needsPushToServer = true;
+            reportsToPush.push(cleanLR);
           }
         }
       });
@@ -447,9 +497,27 @@ async function syncFromServer(force = false) {
       reports = Array.from(reportMap.values());
       save(KEY_REPORTS, reports);
 
-      // Se havia relatórios locais pendentes que não estavam no servidor, sincroniza agora
-      if (needsPushToServer) {
-        syncReportsToServer(reports);
+      // Verifica se há exclusões ou adições locais pendentes de envio ao servidor
+      const serverDeletedTripMap = new Map(serverDeletedTrips.map(d => [d.id, d.deletedAt]));
+      const serverDeletedReportMap = new Map(serverDeletedReports.map(d => [d.id, d.deletedAt]));
+      const hasPendingDeletedTrips = localDeletedTrips.some(d => {
+        const sDel = serverDeletedTripMap.get(d.id);
+        return !sDel || new Date(d.deletedAt).getTime() > new Date(sDel).getTime();
+      }) || serverTrips.some(t => t && t.id && isDeletedByTombstone(t.id, t.updatedAt, deletedTripMap));
+
+      const hasPendingDeletedReports = localDeletedReports.some(d => {
+        const sDel = serverDeletedReportMap.get(d.id);
+        return !sDel || new Date(d.deletedAt).getTime() > new Date(sDel).getTime();
+      });
+
+      if (tripsToPush.length > 0 || reportsToPush.length > 0 || hasPendingDeletedTrips || hasPendingDeletedReports) {
+        const syncRes = await syncAllToServer(tripsToPush, reportsToPush, localDeletedTrips, localDeletedReports);
+        if (syncRes && syncRes.db) {
+          _lastServerUpdated = syncRes.db.lastUpdated || _lastServerUpdated;
+          _hasPendingLocalSync = false;
+        }
+      } else {
+        _hasPendingLocalSync = false;
       }
 
       cleanOrphanReports();
@@ -465,12 +533,47 @@ async function syncFromServer(force = false) {
 
 async function syncTripsToServer(list) {
   try {
-    await fetch('/api/trips', {
+    const deletedTrips = normalizeTombstoneList(load(KEY_DELETED_TRIPS));
+    const res = await fetch('/api/trips', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(list)
+      body: JSON.stringify({ trips: list, deletedTrips })
     });
+    if (res.ok) {
+      const data = await res.json();
+      if (data.lastUpdated) _lastServerUpdated = data.lastUpdated;
+      return data;
+    }
   } catch (e) { console.warn('Falha ao enviar viagens ao servidor:', e); }
+  return null;
+}
+
+// Exclui uma viagem no servidor usando tombstone persistente
+async function deleteTripOnServer(id) {
+  try {
+    const res = await fetch('/api/trip/' + encodeURIComponent(id), { method: 'DELETE' });
+    if (res.ok) {
+      const data = await res.json();
+      if (data.lastUpdated) _lastServerUpdated = data.lastUpdated;
+      setServerStatus(true, data.count, reports.length);
+      return data;
+    }
+  } catch (e) { console.warn('Falha ao excluir viagem no servidor:', e); }
+  return null;
+}
+
+// Exclui um relatório no servidor usando tombstone persistente
+async function deleteReportOnServer(id) {
+  try {
+    const res = await fetch('/api/report/' + encodeURIComponent(id), { method: 'DELETE' });
+    if (res.ok) {
+      const data = await res.json();
+      if (data.lastUpdated) _lastServerUpdated = data.lastUpdated;
+      setServerStatus(true, trips.length, data.count);
+      return data;
+    }
+  } catch (e) { console.warn('Falha ao excluir relatório no servidor:', e); }
+  return null;
 }
 
 async function saveSingleTripToServer(trip) {
@@ -482,6 +585,7 @@ async function saveSingleTripToServer(trip) {
     });
     if (res.ok) {
       const data = await res.json();
+      if (data.lastUpdated) _lastServerUpdated = data.lastUpdated;
       setServerStatus(true, data.count, reports.length);
       return data;
     }
@@ -493,12 +597,19 @@ async function saveSingleTripToServer(trip) {
 
 async function syncReportsToServer(list) {
   try {
-    await fetch('/api/reports', {
+    const deletedReports = normalizeTombstoneList(load(KEY_DELETED_REPORTS));
+    const res = await fetch('/api/reports', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(list)
+      body: JSON.stringify({ reports: list, deletedReports })
     });
+    if (res.ok) {
+      const data = await res.json();
+      if (data.lastUpdated) _lastServerUpdated = data.lastUpdated;
+      return data;
+    }
   } catch (e) { console.warn('Falha ao enviar relatórios ao servidor:', e); }
+  return null;
 }
 
 async function saveSingleReportToServer(rep) {
@@ -510,6 +621,7 @@ async function saveSingleReportToServer(rep) {
     });
     if (res.ok) {
       const data = await res.json();
+      if (data.lastUpdated) _lastServerUpdated = data.lastUpdated;
       setServerStatus(true, trips.length, data.count);
       return data;
     }
@@ -519,14 +631,23 @@ async function saveSingleReportToServer(rep) {
   return null;
 }
 
-async function syncAllToServer(tripsList, reportsList) {
+async function syncAllToServer(tripsList, reportsList, deletedTripsList = [], deletedReportsList = []) {
   try {
-    await fetch('/api/sync', {
+    const res = await fetch('/api/sync', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ trips: tripsList, reports: reportsList })
+      body: JSON.stringify({
+        trips: tripsList,
+        reports: reportsList,
+        deletedTrips: deletedTripsList,
+        deletedReports: deletedReportsList
+      })
     });
+    if (res.ok) {
+      return await res.json();
+    }
   } catch (e) { console.warn('Falha ao sincronizar dados com o servidor:', e); }
+  return null;
 }
 
 async function openBackupModal() {
@@ -564,6 +685,10 @@ async function handleBackupImport(e) {
     });
     if (res.ok) {
       const result = await res.json();
+      const importedTripIds = new Set((json.trips || []).map(t => t && t.id).filter(Boolean));
+      const importedReportIds = new Set((json.reports || []).map(r => r && (r.tripId || r.id)).filter(Boolean));
+      save(KEY_DELETED_TRIPS, normalizeTombstoneList(load(KEY_DELETED_TRIPS)).filter(d => !importedTripIds.has(d.id)));
+      save(KEY_DELETED_REPORTS, normalizeTombstoneList(load(KEY_DELETED_REPORTS)).filter(d => !importedReportIds.has(d.id)));
       showToast('Backup restaurado com sucesso!');
       await syncFromServer(true);
       closeModal('backup-modal');
@@ -596,7 +721,7 @@ function showToast(msg) {
   }, 3500);
 }
 
-const KEY_TRIPS='agenda-vibra:trips', KEY_REPORTS='agenda-vibra:reports', KEY_USER='agenda-vibra:user';
+const KEY_TRIPS='agenda-vibra:trips', KEY_REPORTS='agenda-vibra:reports', KEY_USER='agenda-vibra:user', KEY_DELETED_TRIPS='agenda-vibra:deleted-trips', KEY_DELETED_REPORTS='agenda-vibra:deleted-reports';
 const load=k=>{try{return JSON.parse(localStorage.getItem(k))||[]}catch{return[]}};
 const save=(k,v)=>localStorage.setItem(k,JSON.stringify(v));
 
@@ -1214,7 +1339,7 @@ function openTripModal(trip=null,iso=null){
   openModal('trip-modal');
 }
 
-$('trip-form').addEventListener('submit',e=>{
+$('trip-form').addEventListener('submit',async e=>{
   e.preventDefault();
   if(!currentUser) return;
   const title=($('event-title').value||$('destination-input').value).trim();
@@ -1239,24 +1364,34 @@ $('trip-form').addEventListener('submit',e=>{
     updatedAt:new Date().toISOString()
   };
 
+  const submitBtn=$('trip-form').querySelector('button[type="submit"]');
+  if(submitBtn){ submitBtn.disabled=true; submitBtn.textContent='Salvando...'; }
+
   try{
     const id=editId||uid('trip');
     const newTrip={id,...data};
     const next=[...trips.filter(t=>t.id!==id),newTrip];
+    clearLocalTombstone(KEY_DELETED_TRIPS,id);
     save(KEY_TRIPS,next);
     trips=next;
     refresh();
 
-    // Salvar viagem no servidor imediatamente com backup e redundância
-    saveSingleTripToServer(newTrip).catch(()=>{
-      syncTripsToServer(next);
-    });
+    // Salvar viagem no servidor imediatamente com confirmação
+    let saved=await saveSingleTripToServer(newTrip);
+    if(!saved||!saved.success){
+      saved=await syncTripsToServer(next);
+    }
+    if(!saved||!saved.success){
+      _hasPendingLocalSync=true;
+    }
 
     closeModal('trip-modal');
     showToast('Viagem salva com sucesso!');
   }catch(err){
     console.error(err);
     showErr('trip-error','Não foi possível salvar a viagem.');
+  }finally{
+    if(submitBtn){ submitBtn.disabled=false; submitBtn.textContent='Salvar viagem'; }
   }
 });
 
@@ -1310,25 +1445,32 @@ function editTrip(id){
   openTripModal(t);
 }
 
-function deleteTrip(id){
+async function persistTripDeletion(id){
+  reports.filter(r=>(r.tripId===id||r.id===id)).forEach(r=>[...(r.photos||[]),...(r.attachments||[])].forEach(f=>{if(f.id)delFile(f.id)}));
+  const nt=trips.filter(x=>x.id!==id);
+  const nr=reports.filter(r=>r.tripId!==id&&r.id!==id);
+  const deletedAt=new Date().toISOString();
+  recordLocalTombstone(KEY_DELETED_TRIPS,id,deletedAt);
+  recordLocalTombstone(KEY_DELETED_REPORTS,id,deletedAt);
+  save(KEY_TRIPS,nt);
+  save(KEY_REPORTS,nr);
+  trips=nt;
+  reports=nr;
+  refresh();
+
+  const serverRes=await deleteTripOnServer(id);
+  if(!serverRes||!serverRes.success){
+    _hasPendingLocalSync=true;
+  }
+}
+
+async function deleteTrip(id){
   const t=trips.find(x=>x.id===id);
   if(!canEdit(t)||!confirm('Excluir a viagem para '+t.title+'?')) return;
   try{
-    reports.filter(r=>(r.tripId===id||r.id===id)).forEach(r=>[...(r.photos||[]),...(r.attachments||[])].forEach(f=>{if(f.id)delFile(f.id)}));
-    const nt=trips.filter(x=>x.id!==id);
-    const nr=reports.filter(r=>r.tripId!==id&&r.id!==id);
-    save(KEY_TRIPS,nt);
-    save(KEY_REPORTS,nr);
-    trips=nt;
-    reports=nr;
-    syncTripsToServer(nt);
-    fetch('/api/trip/' + encodeURIComponent(id), { method: 'DELETE' }).catch(() => {});
-    fetch('/api/report/' + encodeURIComponent(id), { method: 'DELETE' }).catch(() => {});
-    syncReportsToServer(nr);
-    cleanOrphanReports();
-    refresh();
     closeModal('details-modal');
     closeModal('day-trips-modal');
+    await persistTripDeletion(id);
     showToast('Viagem excluída.');
   }catch(err){
     console.error(err);
@@ -1443,23 +1585,11 @@ function openTripDetailsFromDay(id){
   openTripDetails(id);
 }
 
-function deleteTripFromDay(id, iso){
+async function deleteTripFromDay(id, iso){
   const t = trips.find(x => x.id === id);
   if(!t || !confirm('Excluir a viagem para ' + t.title + ' (' + normalizeName(t.owner) + ')?')) return;
   try{
-    reports.filter(r => (r.tripId === id || r.id === id)).forEach(r => [...(r.photos || []), ...(r.attachments || [])].forEach(f => { if(f.id) delFile(f.id); }));
-    const nt = trips.filter(x => x.id !== id);
-    const nr = reports.filter(r => r.tripId !== id && r.id !== id);
-    save(KEY_TRIPS, nt);
-    save(KEY_REPORTS, nr);
-    trips = nt;
-    reports = nr;
-    syncTripsToServer(nt);
-    fetch('/api/trip/' + encodeURIComponent(id), { method: 'DELETE' }).catch(() => {});
-    fetch('/api/report/' + encodeURIComponent(id), { method: 'DELETE' }).catch(() => {});
-    syncReportsToServer(nr);
-    cleanOrphanReports();
-    refresh();
+    await persistTripDeletion(id);
     showToast('Viagem excluída.');
 
     const remaining = trips.filter(x => inRange(x, iso));
@@ -1484,16 +1614,17 @@ function cleanOrphanReports(){
   });
   if(orphans.length > 0){
     console.warn('Removendo relatórios órfãos cuja viagem foi excluída do calendário:', orphans.length);
+    const deletedAt = new Date().toISOString();
     orphans.forEach(r => {
       const k = r.tripId || r.id;
       [...(r.photos || []), ...(r.attachments || [])].forEach(f => {
         if(f && f.id) delFile(f.id);
       });
-      fetch('/api/report/' + encodeURIComponent(k), { method: 'DELETE' }).catch(() => {});
+      recordLocalTombstone(KEY_DELETED_REPORTS, k, deletedAt);
+      deleteReportOnServer(k);
     });
     reports = reports.filter(r => validTripIds.has(r.tripId || r.id));
     save(KEY_REPORTS, reports);
-    syncReportsToServer(reports);
   }
 }
 
@@ -1511,16 +1642,20 @@ async function deleteReport(id){
     });
 
     const targetId = r.tripId || r.id;
+    recordLocalTombstone(KEY_DELETED_REPORTS, targetId);
     const nr = reports.filter(x => x.tripId !== targetId && x.id !== targetId);
     save(KEY_REPORTS, nr);
     reports = nr;
 
-    fetch('/api/report/' + encodeURIComponent(targetId), { method: 'DELETE' }).catch(() => {});
-    syncReportsToServer(nr);
-
     closeModal('details-modal');
     closeModal('report-modal');
     refresh();
+
+    const serverRes = await deleteReportOnServer(targetId);
+    if (!serverRes || !serverRes.success) {
+      _hasPendingLocalSync = true;
+    }
+
     showToast('Relatório excluído com sucesso!');
   } catch(err) {
     console.error(err);
@@ -1562,7 +1697,10 @@ function openReportModal(tripId){
     $('report-results').value=r.results||'';
     $('report-notes').value=r.notes||'';
     Promise.all((r.photos||[]).map(fileURL)).then(urls=>{
-      $('photo-preview').innerHTML=urls.map((u,i)=>`<img src='${u}' class='thumb' alt='${esc(r.photos[i].name)}'>`).join('');
+      $('photo-preview').innerHTML=urls.map((u,i)=>u
+        ? `<img src='${u}' class='thumb' alt='${esc(r.photos[i].name)}'>`
+        : `<div class='thumb bg-slate-100 border border-slate-200 flex items-center justify-center text-[10px] text-slate-400 text-center p-1'>Indisponível</div>`
+      ).join('');
     });
     $('file-preview').innerHTML=(r.attachments||[]).map(a=>`<div class='bg-slate-50 rounded-lg px-3 py-2 text-xs'>📎 ${esc(a.name)}${a.size?' ('+fmtSize(a.size)+')':''}</div>`).join('');
   }
@@ -1602,12 +1740,103 @@ const delFile = id => {
   try { fetch('/api/upload/' + id, { method: 'DELETE' }).catch(() => {}); } catch (_) {}
 };
 const fmtSize=b=>b>=1048576?(b/1048576).toFixed(1).replace('.',',')+' MB':Math.max(1,Math.round(b/1024))+' KB';
+const _blobUrlCache = new Map();
+function normalizeUploadUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return '';
+  if (rawUrl.startsWith('data:') || rawUrl.startsWith('blob:')) return rawUrl;
+  const idx = rawUrl.indexOf('/uploads/');
+  if (idx !== -1) return rawUrl.slice(idx);
+  return rawUrl;
+}
+function dataURLToBlobURL(dataUrl, cacheKey = '') {
+  const key = cacheKey || dataUrl.slice(0, 128) + ':' + dataUrl.length;
+  if (_blobUrlCache.has(key)) return _blobUrlCache.get(key);
+  try {
+    const comma = dataUrl.indexOf(',');
+    if (comma === -1) return dataUrl;
+    const header = dataUrl.slice(0, comma);
+    const body = dataUrl.slice(comma + 1);
+    const mimeMatch = header.match(/data:([^;]+)/i);
+    const mime = mimeMatch ? mimeMatch[1] : 'application/octet-stream';
+    const isBase64 = /;base64/i.test(header);
+    let blob;
+    if (isBase64) {
+      const bin = atob(body);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      blob = new Blob([bytes], { type: mime });
+    } else {
+      blob = new Blob([decodeURIComponent(body)], { type: mime });
+    }
+    const blobUrl = URL.createObjectURL(blob);
+    _blobUrlCache.set(key, blobUrl);
+    return blobUrl;
+  } catch (_) {
+    return dataUrl;
+  }
+}
+async function checkServerFileExists(url) {
+  try {
+    const check = await fetch(url, { method: 'HEAD', cache: 'no-store' });
+    return { ok: check.ok, networkError: false };
+  } catch (_) {
+    return { ok: false, networkError: true };
+  }
+}
 /* Aceita arquivos no servidor (url), novos/antigos no IndexedDB (id) e em base64 (data) */
 async function fileURL(f){
   if(!f) return '';
-  if(f.url) return f.url;
-  if(f.data) return f.data;
-  try{const b=await getFile(f.id);return b?URL.createObjectURL(b):''}catch{return ''}
+  const directUrl = normalizeUploadUrl(f.url);
+
+  // 1. Data URL ou Blob URL direta
+  if(directUrl.startsWith('data:')) return dataURLToBlobURL(directUrl, f.id || '');
+  if(directUrl.startsWith('blob:')) return directUrl;
+
+  // 2. URL do servidor — verifica disponibilidade e faz fallback se movido/local
+  if(directUrl){
+    if(directUrl.startsWith('/uploads/')){
+      const res = await checkServerFileExists(directUrl);
+      if(res.ok) return directUrl;
+      if(!res.networkError && f.id){
+        const byIdUrl = '/uploads/' + encodeURIComponent(f.id);
+        const byIdRes = await checkServerFileExists(byIdUrl);
+        if(byIdRes.ok) return byIdUrl;
+      }
+      if(f.id){
+        try{
+          const b = await getFile(f.id);
+          if(b) return URL.createObjectURL(b);
+        }catch(_){}
+      }
+      if(res.networkError) return directUrl;
+    } else {
+      return directUrl;
+    }
+  }
+
+  // 3. Base64 (legado)
+  if(f.data) return dataURLToBlobURL(f.data, f.id || '');
+
+  // 4. Tentar construir URL do servidor a partir do id e mês
+  if(f.id){
+    const ext = (f.name && f.name.includes('.')) ? ('.' + f.name.split('.').pop()) : '';
+    const candidates = [];
+    if(f.month) candidates.push('/uploads/' + encodeURIComponent(f.month) + '/' + encodeURIComponent(f.id + ext));
+    candidates.push('/uploads/' + encodeURIComponent(f.id + ext));
+    if(ext) candidates.push('/uploads/' + encodeURIComponent(f.id));
+
+    for(const url of candidates){
+      const res = await checkServerFileExists(url);
+      if(res.ok) return url;
+    }
+
+    // Fallback: tentar recuperar do IndexedDB local
+    try{
+      const b = await getFile(f.id);
+      if(b) return URL.createObjectURL(b);
+    }catch(_){}
+  }
+  return '';
 }
 const toData = async (f, month) => {
   try {
@@ -1699,6 +1928,7 @@ $('report-form').addEventListener('submit',async e=>{
     };
 
     reportMonth=tripMonth;
+    clearLocalTombstone(KEY_DELETED_REPORTS,tripId);
     const next=[...reports.filter(r=>r.tripId!==tripId&&r.id!==tripId),rep];
     save(KEY_REPORTS,next);
     reports=next;
@@ -1715,8 +1945,11 @@ $('report-form').addEventListener('submit',async e=>{
 
     if (!savedOnServer) {
       try {
-        await syncReportsToServer(next);
-      } catch (_) {}
+        const syncRes = await syncReportsToServer(next);
+        if (!syncRes || !syncRes.success) _hasPendingLocalSync = true;
+      } catch (_) {
+        _hasPendingLocalSync = true;
+      }
     }
 
     closeModal('report-modal');
@@ -1760,11 +1993,27 @@ async function viewReport(id){
     ${block('Observações',r.notes)}
     <p class='lbl'>Fotos</p>
     <div class='flex flex-wrap gap-2 mb-4'>
-      ${(r.photos||[]).length?r.photos.map((p,i)=>`<a href='${photoUrls[i]}' target='_blank' rel='noopener noreferrer'><img src='${photoUrls[i]}' class='thumb border border-slate-200 hover:opacity-90 transition-opacity' alt='${esc(p.name)}' title='Clique para abrir foto ampliada'></a>`).join(''):'<span class="text-xs text-slate-400 italic">Nenhuma foto anexada.</span>'}
+      ${(r.photos||[]).length?r.photos.map((p,i)=>photoUrls[i]
+        ? `<a href='${photoUrls[i]}' target='_blank' rel='noopener noreferrer' title='Clique para abrir foto ampliada'><img src='${photoUrls[i]}' class='thumb border border-slate-200 hover:opacity-90 transition-opacity' alt='${esc(p.name)}'></a>`
+        : `<div class='thumb bg-slate-100 border border-slate-200 flex items-center justify-center text-[10px] text-slate-400 text-center p-1' title='Arquivo não encontrado no servidor ou navegador'>Foto indisponível</div>`
+      ).join(''):'<span class="text-xs text-slate-400 italic">Nenhuma foto anexada.</span>'}
     </div>
     <p class='lbl'>Anexos</p>
-    <div class='space-y-1 mb-5'>
-      ${(r.attachments||[]).length?r.attachments.map((a,i)=>`<a href='${attUrls[i]}${attUrls[i].includes('?')?'&':'?'}filename=${encodeURIComponent(a.name)}' download='${esc(a.name)}' target='_blank' class='flex items-center justify-between bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg px-3 py-2 text-xs font-semibold text-slate-700 transition-colors'><span>📎 ${esc(a.name)}${a.size?' ('+fmtSize(a.size)+')':''}</span><span class='text-[10px] text-[#007A33] font-bold uppercase tracking-wider ml-2'>Baixar</span></a>`).join(''):'<span class="text-xs text-slate-400 italic">Nenhum anexo.</span>'}
+    <div class='space-y-1.5 mb-5'>
+      ${(r.attachments||[]).length?r.attachments.map((a,i)=>{
+        const u=attUrls[i];
+        if(!u){
+          return `<div class='flex items-center justify-between bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-xs text-slate-400'><span>📎 ${esc(a.name)}${a.size?' ('+fmtSize(a.size)+')':''}</span><span class='text-[10px] font-bold uppercase tracking-wider ml-2'>Indisponível</span></div>`;
+        }
+        const dlUrl=u.startsWith('/uploads/')?(u+(u.includes('?')?'&':'?')+'filename='+encodeURIComponent(a.name)):u;
+        return `<div class='flex items-center justify-between gap-2 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg px-3 py-2 text-xs font-semibold text-slate-700 transition-colors'>
+          <a href='${u}' target='_blank' rel='noopener noreferrer' class='flex-1 min-w-0 truncate hover:text-[#007A33]' title='Clique para abrir arquivo'>📎 ${esc(a.name)}${a.size?' ('+fmtSize(a.size)+')':''}</a>
+          <div class='flex items-center gap-2 shrink-0'>
+            <a href='${u}' target='_blank' rel='noopener noreferrer' class='text-[10px] text-slate-600 hover:text-[#007A33] font-bold uppercase tracking-wider px-2 py-1 rounded border border-slate-200 bg-white'>Abrir</a>
+            <a href='${dlUrl}' download='${esc(a.name)}' class='text-[10px] text-[#007A33] hover:underline font-bold uppercase tracking-wider'>Baixar</a>
+          </div>
+        </div>`;
+      }).join(''):'<span class="text-xs text-slate-400 italic">Nenhum anexo.</span>'}
     </div>
     <div class='border-t border-slate-100 pt-4 flex flex-wrap items-center justify-between gap-2'>
       <button type='button' onclick="openReportModal('${r.tripId||r.id}')" class='btn btn-g font-bold'>Editar relatório</button>

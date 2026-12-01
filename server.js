@@ -39,8 +39,46 @@ function logActivity(action, details) {
   }
 }
 
+// Mescla listas de tombstones ({ id, deletedAt }) mantendo o registro mais recente por id
+function normalizeTombstones(list) {
+  const map = new Map();
+  (Array.isArray(list) ? list : []).forEach(item => {
+    const id = typeof item === 'string' ? item : item && item.id;
+    if (!id) return;
+    const deletedAt = (typeof item === 'object' && item.deletedAt) ? item.deletedAt : new Date(0).toISOString();
+    const prev = map.get(id);
+    if (!prev || new Date(deletedAt).getTime() >= new Date(prev.deletedAt).getTime()) {
+      map.set(id, { id, deletedAt });
+    }
+  });
+  return Array.from(map.values());
+}
+
+function mergeTombstones(existing, incoming) {
+  return normalizeTombstones([...(existing || []), ...(incoming || [])]);
+}
+
+function removeTombstone(list, id) {
+  return (Array.isArray(list) ? list : []).filter(item => (typeof item === 'string' ? item : item && item.id) !== id);
+}
+
+function filterByTombstones(items, tombstones, getId, getTime) {
+  const tombMap = new Map();
+  normalizeTombstones(tombstones).forEach(t => {
+    tombMap.set(t.id, new Date(t.deletedAt).getTime());
+  });
+  return (Array.isArray(items) ? items : []).filter(item => {
+    const id = getId(item);
+    if (!id) return false;
+    const delTime = tombMap.get(id);
+    if (delTime === undefined) return true;
+    const itemTime = new Date(getTime(item) || 0).getTime();
+    return itemTime > delTime;
+  });
+}
+
 // Mescla listas de viagens com segurança (preserva existentes e atualiza as mais recentes por id)
-function mergeTrips(existing, incoming) {
+function mergeTrips(existing, incoming, deletedTrips = []) {
   const map = new Map();
   (existing || []).forEach(t => {
     if (t && t.id) {
@@ -61,11 +99,11 @@ function mergeTrips(existing, incoming) {
       }
     }
   });
-  return Array.from(map.values());
+  return filterByTombstones(Array.from(map.values()), deletedTrips, t => t.id, t => t.updatedAt);
 }
 
 // Mescla listas de relatórios de forma segura (preserva relatórios existentes e atualiza os mais recentes)
-function mergeReports(existing, incoming) {
+function mergeReports(existing, incoming, deletedReports = []) {
   const map = new Map();
   (existing || []).forEach(r => {
     if (r && (r.tripId || r.id)) {
@@ -89,7 +127,7 @@ function mergeReports(existing, incoming) {
       }
     }
   });
-  return Array.from(map.values());
+  return filterByTombstones(Array.from(map.values()), deletedReports, r => r.tripId || r.id, r => r.updatedAt);
 }
 
 // Ler viagens do arquivo dedicado trips.json
@@ -233,18 +271,28 @@ function saveReportsWithBackup(reportsList) {
 // Garantir banco de dados JSON com recuperação automática e multi-camada
 function readDB() {
   let db = null;
+  let dbFileValid = false;
   // 1. Tentar ler DB_FILE principal
   try {
     if (fs.existsSync(DB_FILE)) {
       const raw = fs.readFileSync(DB_FILE, 'utf8');
-      db = JSON.parse(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        db = parsed;
+        dbFileValid = true;
+      }
     }
   } catch (err) {
     console.error('[ERRO] Falha ao ler database.json:', err.message);
   }
 
-  // 2. Se DB_FILE não existir ou estiver corrompido, tenta template ou inicialização
-  if (!db || typeof db !== 'object') {
+  const fromTripsFile = readTripsFromFile();
+  const tripsFileValid = Array.isArray(fromTripsFile);
+  const fromReportsFile = readReportsFromFile();
+  const reportsFileValid = Array.isArray(fromReportsFile);
+
+  // 2. Se DB_FILE não existir ou estiver corrompido (e trips.json também não existir), tenta template
+  if (!dbFileValid && !tripsFileValid) {
     try {
       if (fs.existsSync(DB_TEMPLATE_FILE)) {
         const raw = fs.readFileSync(DB_TEMPLATE_FILE, 'utf8');
@@ -255,33 +303,37 @@ function readDB() {
   }
 
   if (!db || typeof db !== 'object') {
-    db = { trips: [], reports: [], lastUpdated: new Date().toISOString() };
+    db = { trips: [], reports: [], deletedTrips: [], deletedReports: [], lastUpdated: new Date().toISOString() };
   }
   if (!Array.isArray(db.trips)) db.trips = [];
   if (!Array.isArray(db.reports)) db.reports = [];
+  db.deletedTrips = normalizeTombstones(db.deletedTrips);
+  db.deletedReports = normalizeTombstones(db.deletedReports);
 
-  // 3. Proteção e recuperação de VIAGENS
-  const fromTripsFile = readTripsFromFile();
-  if (fromTripsFile && fromTripsFile.length > 0) {
-    db.trips = mergeTrips(db.trips, fromTripsFile);
-  } else if (db.trips.length === 0) {
+  // 3. Proteção e recuperação de VIAGENS (sem ressuscitar viagens excluídas)
+  if (tripsFileValid && fromTripsFile.length > 0) {
+    db.trips = mergeTrips(db.trips, fromTripsFile, db.deletedTrips);
+  } else if (!dbFileValid && !tripsFileValid && db.trips.length === 0) {
     const fromBackupTrips = readLatestBackupTrips();
     if (fromBackupTrips && fromBackupTrips.length > 0) {
-      db.trips = fromBackupTrips;
+      db.trips = filterByTombstones(fromBackupTrips, db.deletedTrips, t => t.id, t => t.updatedAt);
       console.log(`[RECUPERAÇÃO] ${db.trips.length} viagens restauradas do backup`);
     }
+  } else {
+    db.trips = filterByTombstones(db.trips, db.deletedTrips, t => t.id, t => t.updatedAt);
   }
 
-  // 4. Proteção e recuperação de RELATÓRIOS
-  const fromReportsFile = readReportsFromFile();
-  if (fromReportsFile && fromReportsFile.length > 0) {
-    db.reports = mergeReports(db.reports, fromReportsFile);
-  } else if (db.reports.length === 0) {
+  // 4. Proteção e recuperação de RELATÓRIOS (sem ressuscitar relatórios excluídos)
+  if (reportsFileValid && fromReportsFile.length > 0) {
+    db.reports = mergeReports(db.reports, fromReportsFile, db.deletedReports);
+  } else if (!dbFileValid && !reportsFileValid && db.reports.length === 0) {
     const fromBackup = readLatestBackupReports();
     if (fromBackup && fromBackup.length > 0) {
-      db.reports = fromBackup;
+      db.reports = filterByTombstones(fromBackup, db.deletedReports, r => r.tripId || r.id, r => r.updatedAt);
       console.log(`[RECUPERAÇÃO] ${db.reports.length} relatórios restaurados do backup`);
     }
+  } else {
+    db.reports = filterByTombstones(db.reports, db.deletedReports, r => r.tripId || r.id, r => r.updatedAt);
   }
 
   // Remove relatórios órfãos se a viagem correspondente não existir
@@ -340,13 +392,41 @@ const MIME_TYPES = {
   '.gif': 'image/gif',
   '.svg': 'image/svg+xml',
   '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
   '.ico': 'image/x-icon',
   '.pdf': 'application/pdf',
   '.txt': 'text/plain; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
   '.zip': 'application/zip',
+  '.doc': 'application/msword',
   '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+  '.xls': 'application/vnd.ms-excel',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.ppt': 'application/vnd.ms-powerpoint',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
 };
+
+const EXT_BY_MIME = {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/gif': '.gif',
+  'image/webp': '.webp',
+  'image/svg+xml': '.svg',
+  'application/pdf': '.pdf',
+  'text/plain': '.txt',
+  'text/csv': '.csv',
+  'application/zip': '.zip',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx'
+};
+
+function safeDecode(str) {
+  try {
+    return decodeURIComponent(str);
+  } catch (_) {
+    return str;
+  }
+}
 
 function parseBody(req) {
   return new Promise((resolve, reject) => {
@@ -408,7 +488,13 @@ function serveStatic(req, res, filePath, downloadName = null) {
     }
 
     res.writeHead(200, headers);
+    if (req.method === 'HEAD') {
+      return res.end();
+    }
     const stream = fs.createReadStream(safePath);
+    stream.on('error', () => {
+      if (!res.writableEnded) res.end();
+    });
     stream.pipe(res);
   });
 }
@@ -426,7 +512,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   const reqUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-  const pathname = decodeURIComponent(reqUrl.pathname);
+  const pathname = safeDecode(reqUrl.pathname);
 
   // ===================== API ENDPOINTS =====================
   // 0. Informações de rede e links de acesso da equipe
@@ -462,29 +548,48 @@ const server = http.createServer(async (req, res) => {
       }
 
       const db = readDB();
-      db.trips = mergeTrips(db.trips || [], [trip]);
+      db.deletedTrips = removeTombstone(db.deletedTrips, trip.id);
+      db.trips = mergeTrips(db.trips || [], [trip], db.deletedTrips);
+
+      // Ajustar mês do relatório vinculado se a data da viagem mudou
+      if (trip.startDate && Array.isArray(db.reports)) {
+        db.reports = db.reports.map(r => {
+          const tid = r.tripId || r.id;
+          if (tid === trip.id) {
+            return { ...r, month: trip.startDate.slice(0, 7) };
+          }
+          return r;
+        });
+      }
+
       writeDB(db);
 
       logActivity('SALVAR_VIAGEM', { id: trip.id, title: trip.title, owner: trip.owner, startDate: trip.startDate, endDate: trip.endDate });
-      return sendJSON(res, 200, { success: true, trip, count: db.trips.length });
+      return sendJSON(res, 200, { success: true, trip, count: db.trips.length, lastUpdated: db.lastUpdated });
     } catch (e) {
       return sendJSON(res, 500, { success: false, error: e.message });
     }
   }
 
-  // 2b. Excluir viagem individualmente
+  // 2b. Excluir viagem individualmente (com tombstone persistente)
   if (req.method === 'DELETE' && pathname.startsWith('/api/trip/')) {
     try {
-      const targetId = decodeURIComponent(pathname.replace('/api/trip/', '')).trim();
+      const targetId = safeDecode(pathname.replace('/api/trip/', '')).trim();
+      if (!targetId) {
+        return sendJSON(res, 400, { success: false, error: 'ID da viagem obrigatório.' });
+      }
       const db = readDB();
       const initialCount = db.trips.length;
+      const nowIso = new Date().toISOString();
       db.trips = (db.trips || []).filter(t => t.id !== targetId);
-      // Remove também o relatório vinculado se existir
+      // Remove também o relatório vinculado se existir e registra tombstones
       db.reports = (db.reports || []).filter(r => r.tripId !== targetId && r.id !== targetId);
+      db.deletedTrips = mergeTombstones(db.deletedTrips, [{ id: targetId, deletedAt: nowIso }]);
+      db.deletedReports = mergeTombstones(db.deletedReports, [{ id: targetId, deletedAt: nowIso }]);
       writeDB(db);
 
       logActivity('EXCLUIR_VIAGEM', { id: targetId, removed: initialCount !== db.trips.length });
-      return sendJSON(res, 200, { success: true, count: db.trips.length });
+      return sendJSON(res, 200, { success: true, count: db.trips.length, lastUpdated: db.lastUpdated, deletedTrips: db.deletedTrips });
     } catch (e) {
       return sendJSON(res, 500, { success: false, error: e.message });
     }
@@ -495,8 +600,12 @@ const server = http.createServer(async (req, res) => {
     try {
       const body = await parseBody(req);
       const incoming = Array.isArray(body) ? body : (body.trips || []);
+      const incomingDeleted = Array.isArray(body && body.deletedTrips) ? body.deletedTrips : [];
       const db = readDB();
-      db.trips = mergeTrips(db.trips || [], incoming);
+      if (incomingDeleted.length > 0) {
+        db.deletedTrips = mergeTombstones(db.deletedTrips, incomingDeleted);
+      }
+      db.trips = mergeTrips(db.trips || [], incoming, db.deletedTrips);
 
       // Ajustar mês dos relatórios se a data da viagem mudou
       const tripMap = new Map(db.trips.map(t => [t.id, t]));
@@ -513,7 +622,38 @@ const server = http.createServer(async (req, res) => {
 
       writeDB(db);
       logActivity('SINCRONIZAR_VIAGENS', { total: db.trips.length, incomingCount: incoming.length });
-      return sendJSON(res, 200, { success: true, count: db.trips.length });
+      return sendJSON(res, 200, { success: true, count: db.trips.length, lastUpdated: db.lastUpdated });
+    } catch (e) {
+      return sendJSON(res, 500, { success: false, error: e.message });
+    }
+  }
+
+  // 2d. SUBSTITUIR completamente a lista de viagens (usado após exclusão para garantir persistência)
+  if (req.method === 'PUT' && pathname === '/api/trips/replace') {
+    try {
+      const body = await parseBody(req);
+      const incoming = Array.isArray(body) ? body : (body.trips || []);
+      const incomingDeleted = Array.isArray(body && body.deletedTrips) ? body.deletedTrips : [];
+      const db = readDB();
+      const nowIso = new Date().toISOString();
+
+      const validIncoming = incoming.filter(t => t && t.id && t.title);
+      const incomingIds = new Set(validIncoming.map(t => t.id));
+      const removedFromDb = (db.trips || [])
+        .filter(t => t && t.id && !incomingIds.has(t.id))
+        .map(t => ({ id: t.id, deletedAt: nowIso }));
+
+      db.deletedTrips = mergeTombstones(db.deletedTrips, [...incomingDeleted, ...removedFromDb]);
+      // Substituição completa — NÃO faz merge, respeita exclusões do cliente
+      db.trips = filterByTombstones(validIncoming, db.deletedTrips, t => t.id, t => t.updatedAt);
+
+      // Remove relatórios órfãos cujas viagens foram excluídas
+      const validIds = new Set(db.trips.map(t => t.id));
+      db.reports = (db.reports || []).filter(r => validIds.has(r.tripId || r.id));
+
+      writeDB(db);
+      logActivity('SUBSTITUIR_VIAGENS', { total: db.trips.length });
+      return sendJSON(res, 200, { success: true, count: db.trips.length, lastUpdated: db.lastUpdated, deletedTrips: db.deletedTrips });
     } catch (e) {
       return sendJSON(res, 500, { success: false, error: e.message });
     }
@@ -538,6 +678,7 @@ const server = http.createServer(async (req, res) => {
       if (!rep.updatedAt) rep.updatedAt = new Date().toISOString();
 
       const db = readDB();
+      db.deletedReports = removeTombstone(db.deletedReports, tripId);
       const tripMap = new Map((db.trips || []).map(t => [t.id, t]));
       const t = tripMap.get(tripId);
       if (t && t.startDate) {
@@ -546,11 +687,11 @@ const server = http.createServer(async (req, res) => {
         rep.month = rep.updatedAt ? rep.updatedAt.slice(0, 7) : new Date().toISOString().slice(0, 7);
       }
 
-      db.reports = mergeReports(db.reports || [], [rep]);
+      db.reports = mergeReports(db.reports || [], [rep], db.deletedReports);
       writeDB(db);
 
       logActivity('SALVAR_RELATORIO', { tripId, author: rep.author, month: rep.month, hasPhotos: (rep.photos || []).length, hasAttachments: (rep.attachments || []).length });
-      return sendJSON(res, 200, { success: true, report: rep, count: db.reports.length });
+      return sendJSON(res, 200, { success: true, report: rep, count: db.reports.length, lastUpdated: db.lastUpdated });
     } catch (e) {
       return sendJSON(res, 500, { success: false, error: e.message });
     }
@@ -559,13 +700,15 @@ const server = http.createServer(async (req, res) => {
   // 3c. Excluir relatório individualmente
   if (req.method === 'DELETE' && pathname.startsWith('/api/report/')) {
     try {
-      const targetId = decodeURIComponent(pathname.replace('/api/report/', '')).trim();
+      const targetId = safeDecode(pathname.replace('/api/report/', '')).trim();
       const db = readDB();
+      const nowIso = new Date().toISOString();
       db.reports = (db.reports || []).filter(r => r.tripId !== targetId && r.id !== targetId);
+      db.deletedReports = mergeTombstones(db.deletedReports, [{ id: targetId, deletedAt: nowIso }]);
       writeDB(db);
 
       logActivity('EXCLUIR_RELATORIO', { tripId: targetId });
-      return sendJSON(res, 200, { success: true, count: db.reports.length });
+      return sendJSON(res, 200, { success: true, count: db.reports.length, lastUpdated: db.lastUpdated });
     } catch (e) {
       return sendJSON(res, 500, { success: false, error: e.message });
     }
@@ -576,7 +719,11 @@ const server = http.createServer(async (req, res) => {
     try {
       const body = await parseBody(req);
       const rawReports = Array.isArray(body) ? body : (body.reports || []);
+      const incomingDeletedReports = Array.isArray(body && body.deletedReports) ? body.deletedReports : [];
       const db = readDB();
+      if (incomingDeletedReports.length > 0) {
+        db.deletedReports = mergeTombstones(db.deletedReports, incomingDeletedReports);
+      }
       const tripMap = new Map((db.trips || []).map(t => [t.id, t]));
       const cleanIncoming = rawReports
         .filter(r => {
@@ -594,37 +741,50 @@ const server = http.createServer(async (req, res) => {
           return { ...r, id: tid, tripId: tid };
         });
 
-      db.reports = mergeReports(db.reports || [], cleanIncoming);
+      db.reports = mergeReports(db.reports || [], cleanIncoming, db.deletedReports);
       writeDB(db);
 
       logActivity('SINCRONIZAR_RELATORIOS', { total: db.reports.length, incomingCount: cleanIncoming.length });
-      return sendJSON(res, 200, { success: true, count: db.reports.length });
+      return sendJSON(res, 200, { success: true, count: db.reports.length, lastUpdated: db.lastUpdated });
     } catch (e) {
       return sendJSON(res, 500, { success: false, error: e.message });
     }
   }
 
-  // 4. Sincronização completa (trips + reports com mesclagem inteligente)
+  // 4. Sincronização completa (trips + reports + tombstones com mesclagem inteligente)
   if (req.method === 'POST' && pathname === '/api/sync') {
     try {
       const body = await parseBody(req);
       const db = readDB();
+      if (Array.isArray(body.deletedTrips) && body.deletedTrips.length > 0) {
+        db.deletedTrips = mergeTombstones(db.deletedTrips, body.deletedTrips);
+      }
+      if (Array.isArray(body.deletedReports) && body.deletedReports.length > 0) {
+        db.deletedReports = mergeTombstones(db.deletedReports, body.deletedReports);
+      }
       if (Array.isArray(body.trips) && body.trips.length > 0) {
-        db.trips = mergeTrips(db.trips || [], body.trips);
+        db.trips = mergeTrips(db.trips || [], body.trips, db.deletedTrips);
+      } else {
+        db.trips = filterByTombstones(db.trips || [], db.deletedTrips, t => t.id, t => t.updatedAt);
       }
       if (Array.isArray(body.reports) && body.reports.length > 0) {
         const tripMap = new Map((db.trips || []).map(t => [t.id, t]));
-        const formatted = body.reports.map(r => {
-          const tid = r.tripId || r.id;
-          const t = tripMap.get(tid);
-          if (t && t.startDate) {
-            r.month = t.startDate.slice(0, 7);
-          } else if (!r.month) {
-            r.month = r.updatedAt ? r.updatedAt.slice(0, 7) : new Date().toISOString().slice(0, 7);
-          }
-          return { ...r, id: tid, tripId: tid };
-        });
-        db.reports = mergeReports(db.reports || [], formatted);
+        const formatted = body.reports
+          .filter(r => tripMap.has(r.tripId || r.id))
+          .map(r => {
+            const tid = r.tripId || r.id;
+            const t = tripMap.get(tid);
+            if (t && t.startDate) {
+              r.month = t.startDate.slice(0, 7);
+            } else if (!r.month) {
+              r.month = r.updatedAt ? r.updatedAt.slice(0, 7) : new Date().toISOString().slice(0, 7);
+            }
+            return { ...r, id: tid, tripId: tid };
+          });
+        db.reports = mergeReports(db.reports || [], formatted, db.deletedReports);
+      } else {
+        const validIds = new Set((db.trips || []).map(t => t.id));
+        db.reports = filterByTombstones((db.reports || []).filter(r => validIds.has(r.tripId || r.id)), db.deletedReports, r => r.tripId || r.id, r => r.updatedAt);
       }
       writeDB(db);
       return sendJSON(res, 200, { success: true, db });
@@ -667,8 +827,12 @@ const server = http.createServer(async (req, res) => {
       }
 
       const db = readDB();
-      db.trips = mergeTrips(db.trips || [], incomingTrips);
-      db.reports = mergeReports(db.reports || [], incomingReports);
+      const importedTripIds = new Set(incomingTrips.map(t => t && t.id).filter(Boolean));
+      const importedReportIds = new Set(incomingReports.map(r => r && (r.tripId || r.id)).filter(Boolean));
+      db.deletedTrips = (db.deletedTrips || []).filter(d => !importedTripIds.has(d.id));
+      db.deletedReports = (db.deletedReports || []).filter(d => !importedReportIds.has(d.id));
+      db.trips = mergeTrips(db.trips || [], incomingTrips, db.deletedTrips);
+      db.reports = mergeReports(db.reports || [], incomingReports, db.deletedReports);
       writeDB(db);
 
       logActivity('RESTAURAR_BACKUP', {
@@ -724,7 +888,9 @@ const server = http.createServer(async (req, res) => {
       fs.mkdirSync(monthDir, { recursive: true });
     }
 
-    const ext = path.extname(originalName) || '';
+    const rawExt = path.extname(originalName);
+    const mimeKey = String(originalType || '').split(';')[0].trim().toLowerCase();
+    const ext = rawExt || EXT_BY_MIME[mimeKey] || '';
     const fileId = 'file_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
     const safeName = fileId + ext;
     const destPath = path.join(monthDir, safeName);
@@ -756,7 +922,7 @@ const server = http.createServer(async (req, res) => {
 
   // 9. Excluir anexo (suporta busca no mês ou raiz de uploads)
   if (req.method === 'DELETE' && pathname.startsWith('/api/upload/')) {
-    const rawTarget = decodeURIComponent(pathname.replace('/api/upload/', '')).replace(/^[/\\]+/, '');
+    const rawTarget = safeDecode(pathname.replace('/api/upload/', '')).replace(/^[/\\]+/, '');
     const directPath = path.normalize(path.join(UPLOADS_DIR, rawTarget));
     if (directPath.startsWith(UPLOADS_DIR) && fs.existsSync(directPath) && fs.statSync(directPath).isFile()) {
       try { fs.unlinkSync(directPath); } catch (_) {}
@@ -795,11 +961,36 @@ const server = http.createServer(async (req, res) => {
       return res.end('Acesso proibido');
     }
     const downloadName = reqUrl.searchParams.get('filename');
+    // 1. Caminho exato
     if (fs.existsSync(cleanPath) && fs.statSync(cleanPath).isFile()) {
       return serveStatic(req, res, cleanPath, downloadName);
     }
-    const fallbackPath = path.join(UPLOADS_DIR, path.basename(relPath));
-    return serveStatic(req, res, fallbackPath, downloadName);
+    // 2. Fallback: buscar o mesmo nome de arquivo na raiz de uploads
+    const baseName = path.basename(relPath);
+    const fallbackPath = path.join(UPLOADS_DIR, baseName);
+    if (fs.existsSync(fallbackPath) && fs.statSync(fallbackPath).isFile()) {
+      return serveStatic(req, res, fallbackPath, downloadName);
+    }
+    // 3. Fallback profundo: buscar em todas as subpastas por nome exato ou prefixo de id
+    const baseId = baseName.split('.')[0]; // ex: file_1792764877428_r3l43s
+    const findFile = (dir) => {
+      if (!fs.existsSync(dir)) return null;
+      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          const found = findFile(full);
+          if (found) return found;
+        } else if (entry.isFile()) {
+          if (entry.name === baseName || entry.name.startsWith(baseId + '.') || entry.name === baseId) {
+            return full;
+          }
+        }
+      }
+      return null;
+    };
+    const deepFound = findFile(UPLOADS_DIR);
+    return serveStatic(req, res, deepFound || fallbackPath, downloadName);
   }
 
   // Pasta de assets
