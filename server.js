@@ -170,17 +170,36 @@ function readLatestBackupTrips() {
   return null;
 }
 
+// Escrita segura de arquivo (atômica via arquivo temporário + fallback para travas do Windows/OneDrive)
+function writeFileSafe(filePath, content) {
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, content, 'utf8');
+    try {
+      fs.renameSync(tmpPath, filePath);
+    } catch (renameErr) {
+      try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch (_) {}
+      fs.writeFileSync(filePath, content, 'utf8');
+    }
+    return true;
+  } catch (err) {
+    try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch (_) {}
+    throw err;
+  }
+}
+
 // Salvar viagens em trips.json e gerar backup rotativo
 function saveTripsWithBackup(tripsList) {
   try {
     const cleanList = Array.isArray(tripsList) ? tripsList : [];
-    fs.writeFileSync(TRIPS_FILE, JSON.stringify(cleanList, null, 2), 'utf8');
+    const payload = JSON.stringify(cleanList, null, 2);
+    writeFileSafe(TRIPS_FILE, payload);
 
     if (cleanList.length > 0) {
       const now = new Date();
       const ts = now.toISOString().replace(/[:.]/g, '-');
       const backupFile = path.join(BACKUPS_DIR, `trips-${ts}.json`);
-      fs.writeFileSync(backupFile, JSON.stringify(cleanList, null, 2), 'utf8');
+      writeFileSafe(backupFile, payload);
 
       try {
         const files = fs.readdirSync(BACKUPS_DIR)
@@ -243,13 +262,14 @@ function readLatestBackupReports() {
 function saveReportsWithBackup(reportsList) {
   try {
     const cleanList = Array.isArray(reportsList) ? reportsList : [];
-    fs.writeFileSync(REPORTS_FILE, JSON.stringify(cleanList, null, 2), 'utf8');
+    const payload = JSON.stringify(cleanList, null, 2);
+    writeFileSafe(REPORTS_FILE, payload);
 
     if (cleanList.length > 0) {
       const now = new Date();
       const ts = now.toISOString().replace(/[:.]/g, '-');
       const backupFile = path.join(BACKUPS_DIR, `reports-${ts}.json`);
-      fs.writeFileSync(backupFile, JSON.stringify(cleanList, null, 2), 'utf8');
+      writeFileSafe(backupFile, payload);
 
       try {
         const files = fs.readdirSync(BACKUPS_DIR)
@@ -348,7 +368,8 @@ function readDB() {
 function writeDB(data) {
   try {
     data.lastUpdated = new Date().toISOString();
-    fs.writeFileSync(DB_FILE, JSON.stringify(data, null, 2), 'utf8');
+    const payload = JSON.stringify(data, null, 2);
+    writeFileSafe(DB_FILE, payload);
     if (Array.isArray(data.trips)) {
       saveTripsWithBackup(data.trips);
     }
@@ -361,7 +382,7 @@ function writeDB(data) {
       const now = new Date();
       const ts = now.toISOString().replace(/[:.]/g, '-');
       const backupFile = path.join(BACKUPS_DIR, `database-${ts}.json`);
-      fs.writeFileSync(backupFile, JSON.stringify(data, null, 2), 'utf8');
+      writeFileSafe(backupFile, payload);
       const files = fs.readdirSync(BACKUPS_DIR)
         .filter(f => f.startsWith('database-') && f.endsWith('.json'))
         .sort();
@@ -386,6 +407,7 @@ const MIME_TYPES = {
   '.js': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
@@ -394,10 +416,21 @@ const MIME_TYPES = {
   '.webp': 'image/webp',
   '.bmp': 'image/bmp',
   '.ico': 'image/x-icon',
+  '.heic': 'image/heic',
   '.pdf': 'application/pdf',
   '.txt': 'text/plain; charset=utf-8',
   '.csv': 'text/csv; charset=utf-8',
+  '.rtf': 'application/rtf',
   '.zip': 'application/zip',
+  '.rar': 'application/vnd.rar',
+  '.7z': 'application/x-7z-compressed',
+  '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.eml': 'message/rfc822',
+  '.msg': 'application/vnd.ms-outlook',
+  '.odt': 'application/vnd.oasis.opendocument.text',
+  '.ods': 'application/vnd.oasis.opendocument.spreadsheet',
+  '.odp': 'application/vnd.oasis.opendocument.presentation',
   '.doc': 'application/msword',
   '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   '.xls': 'application/vnd.ms-excel',
@@ -411,13 +444,20 @@ const EXT_BY_MIME = {
   'image/jpeg': '.jpg',
   'image/gif': '.gif',
   'image/webp': '.webp',
+  'image/bmp': '.bmp',
   'image/svg+xml': '.svg',
+  'image/heic': '.heic',
   'application/pdf': '.pdf',
   'text/plain': '.txt',
   'text/csv': '.csv',
+  'application/json': '.json',
   'application/zip': '.zip',
+  'application/msword': '.doc',
+  'application/vnd.ms-excel': '.xls',
+  'application/vnd.ms-powerpoint': '.ppt',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
-  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx'
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': '.pptx'
 };
 
 function safeDecode(str) {
@@ -430,26 +470,39 @@ function safeDecode(str) {
 
 function parseBody(req) {
   return new Promise((resolve, reject) => {
-    let body = '';
+    const chunks = [];
+    let totalBytes = 0;
+    let settled = false;
     req.on('data', chunk => {
-      body += chunk;
-      if (body.length > 50 * 1024 * 1024) { // 50MB max body limit for JSON
-        reject(new Error('Payload too large'));
+      if (settled) return;
+      totalBytes += chunk.length;
+      if (totalBytes > 50 * 1024 * 1024) { // 50MB max body limit for JSON
+        settled = true;
+        return reject(new Error('Payload too large'));
       }
+      chunks.push(chunk);
     });
     req.on('end', () => {
-      if (!body) return resolve({});
+      if (settled) return;
+      settled = true;
+      if (totalBytes === 0) return resolve({});
       try {
+        const body = Buffer.concat(chunks).toString('utf8');
         resolve(JSON.parse(body));
       } catch (e) {
-        resolve({});
+        reject(new Error('JSON inválido'));
       }
     });
-    req.on('error', reject);
+    req.on('error', err => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
   });
 }
 
 function sendJSON(res, status, data) {
+  if (res.headersSent || res.writableEnded) return;
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Access-Control-Allow-Origin': '*',
@@ -482,7 +535,8 @@ function serveStatic(req, res, filePath, downloadName = null) {
     };
 
     if (downloadName) {
-      headers['Content-Disposition'] = `attachment; filename="${encodeURIComponent(downloadName)}"; filename*=UTF-8''${encodeURIComponent(downloadName)}`;
+      const asciiFallback = String(downloadName).replace(/[^\x20-\x7E]/g, '_').replace(/["\\]/g, '_');
+      headers['Content-Disposition'] = `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(downloadName)}`;
     } else {
       headers['Content-Disposition'] = 'inline';
     }
@@ -500,6 +554,7 @@ function serveStatic(req, res, filePath, downloadName = null) {
 }
 
 const server = http.createServer(async (req, res) => {
+  try {
   // CORS Preflight
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
@@ -511,7 +566,12 @@ const server = http.createServer(async (req, res) => {
     return res.end();
   }
 
-  const reqUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  let reqUrl;
+  try {
+    reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+  } catch (_) {
+    return sendJSON(res, 400, { success: false, error: 'URL inválida.' });
+  }
   const pathname = safeDecode(reqUrl.pathname);
 
   // ===================== API ENDPOINTS =====================
@@ -562,7 +622,9 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
-      writeDB(db);
+      if (!writeDB(db)) {
+        return sendJSON(res, 500, { success: false, error: 'Falha ao gravar viagem no disco do servidor.' });
+      }
 
       logActivity('SALVAR_VIAGEM', { id: trip.id, title: trip.title, owner: trip.owner, startDate: trip.startDate, endDate: trip.endDate });
       return sendJSON(res, 200, { success: true, trip, count: db.trips.length, lastUpdated: db.lastUpdated });
@@ -586,7 +648,9 @@ const server = http.createServer(async (req, res) => {
       db.reports = (db.reports || []).filter(r => r.tripId !== targetId && r.id !== targetId);
       db.deletedTrips = mergeTombstones(db.deletedTrips, [{ id: targetId, deletedAt: nowIso }]);
       db.deletedReports = mergeTombstones(db.deletedReports, [{ id: targetId, deletedAt: nowIso }]);
-      writeDB(db);
+      if (!writeDB(db)) {
+        return sendJSON(res, 500, { success: false, error: 'Falha ao gravar exclusão no disco do servidor.' });
+      }
 
       logActivity('EXCLUIR_VIAGEM', { id: targetId, removed: initialCount !== db.trips.length });
       return sendJSON(res, 200, { success: true, count: db.trips.length, lastUpdated: db.lastUpdated, deletedTrips: db.deletedTrips });
@@ -620,7 +684,9 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
-      writeDB(db);
+      if (!writeDB(db)) {
+        return sendJSON(res, 500, { success: false, error: 'Falha ao gravar viagens no disco do servidor.' });
+      }
       logActivity('SINCRONIZAR_VIAGENS', { total: db.trips.length, incomingCount: incoming.length });
       return sendJSON(res, 200, { success: true, count: db.trips.length, lastUpdated: db.lastUpdated });
     } catch (e) {
@@ -651,7 +717,9 @@ const server = http.createServer(async (req, res) => {
       const validIds = new Set(db.trips.map(t => t.id));
       db.reports = (db.reports || []).filter(r => validIds.has(r.tripId || r.id));
 
-      writeDB(db);
+      if (!writeDB(db)) {
+        return sendJSON(res, 500, { success: false, error: 'Falha ao gravar lista de viagens no disco do servidor.' });
+      }
       logActivity('SUBSTITUIR_VIAGENS', { total: db.trips.length });
       return sendJSON(res, 200, { success: true, count: db.trips.length, lastUpdated: db.lastUpdated, deletedTrips: db.deletedTrips });
     } catch (e) {
@@ -673,11 +741,18 @@ const server = http.createServer(async (req, res) => {
         return sendJSON(res, 400, { success: false, error: 'tripId obrigatório' });
       }
       const tripId = rep.tripId || rep.id;
+      const attachedTrip = rep.trip && rep.trip.id === tripId && rep.trip.title ? rep.trip : null;
+      delete rep.trip;
       rep.id = tripId;
       rep.tripId = tripId;
       if (!rep.updatedAt) rep.updatedAt = new Date().toISOString();
 
       const db = readDB();
+      if (attachedTrip) {
+        if (!attachedTrip.updatedAt) attachedTrip.updatedAt = rep.updatedAt;
+        db.deletedTrips = removeTombstone(db.deletedTrips, tripId);
+        db.trips = mergeTrips(db.trips || [], [attachedTrip], db.deletedTrips);
+      }
       db.deletedReports = removeTombstone(db.deletedReports, tripId);
       const tripMap = new Map((db.trips || []).map(t => [t.id, t]));
       const t = tripMap.get(tripId);
@@ -688,7 +763,9 @@ const server = http.createServer(async (req, res) => {
       }
 
       db.reports = mergeReports(db.reports || [], [rep], db.deletedReports);
-      writeDB(db);
+      if (!writeDB(db)) {
+        return sendJSON(res, 500, { success: false, error: 'Falha ao gravar relatório no disco do servidor.' });
+      }
 
       logActivity('SALVAR_RELATORIO', { tripId, author: rep.author, month: rep.month, hasPhotos: (rep.photos || []).length, hasAttachments: (rep.attachments || []).length });
       return sendJSON(res, 200, { success: true, report: rep, count: db.reports.length, lastUpdated: db.lastUpdated });
@@ -705,7 +782,9 @@ const server = http.createServer(async (req, res) => {
       const nowIso = new Date().toISOString();
       db.reports = (db.reports || []).filter(r => r.tripId !== targetId && r.id !== targetId);
       db.deletedReports = mergeTombstones(db.deletedReports, [{ id: targetId, deletedAt: nowIso }]);
-      writeDB(db);
+      if (!writeDB(db)) {
+        return sendJSON(res, 500, { success: false, error: 'Falha ao gravar exclusão de relatório no servidor.' });
+      }
 
       logActivity('EXCLUIR_RELATORIO', { tripId: targetId });
       return sendJSON(res, 200, { success: true, count: db.reports.length, lastUpdated: db.lastUpdated });
@@ -742,7 +821,9 @@ const server = http.createServer(async (req, res) => {
         });
 
       db.reports = mergeReports(db.reports || [], cleanIncoming, db.deletedReports);
-      writeDB(db);
+      if (!writeDB(db)) {
+        return sendJSON(res, 500, { success: false, error: 'Falha ao gravar relatórios no disco do servidor.' });
+      }
 
       logActivity('SINCRONIZAR_RELATORIOS', { total: db.reports.length, incomingCount: cleanIncoming.length });
       return sendJSON(res, 200, { success: true, count: db.reports.length, lastUpdated: db.lastUpdated });
@@ -786,7 +867,9 @@ const server = http.createServer(async (req, res) => {
         const validIds = new Set((db.trips || []).map(t => t.id));
         db.reports = filterByTombstones((db.reports || []).filter(r => validIds.has(r.tripId || r.id)), db.deletedReports, r => r.tripId || r.id, r => r.updatedAt);
       }
-      writeDB(db);
+      if (!writeDB(db)) {
+        return sendJSON(res, 500, { success: false, error: 'Falha ao sincronizar dados no disco do servidor.' });
+      }
       return sendJSON(res, 200, { success: true, db });
     } catch (e) {
       return sendJSON(res, 500, { success: false, error: e.message });
@@ -833,7 +916,9 @@ const server = http.createServer(async (req, res) => {
       db.deletedReports = (db.deletedReports || []).filter(d => !importedReportIds.has(d.id));
       db.trips = mergeTrips(db.trips || [], incomingTrips, db.deletedTrips);
       db.reports = mergeReports(db.reports || [], incomingReports, db.deletedReports);
-      writeDB(db);
+      if (!writeDB(db)) {
+        return sendJSON(res, 500, { success: false, error: 'Falha ao gravar backup restaurado no disco.' });
+      }
 
       logActivity('RESTAURAR_BACKUP', {
         viagensImportadas: incomingTrips.length,
@@ -876,6 +961,7 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && pathname === '/api/upload') {
     const originalName = reqUrl.searchParams.get('name') || 'arquivo';
     const originalType = reqUrl.searchParams.get('type') || 'application/octet-stream';
+    const requestedId = String(reqUrl.searchParams.get('id') || '').replace(/[^a-zA-Z0-9_-]/g, '');
     let month = reqUrl.searchParams.get('month'); // formato esperado: YYYY-MM
     if (!month || !/^\d{4}-\d{2}$/.test(month)) {
       const now = new Date();
@@ -888,17 +974,36 @@ const server = http.createServer(async (req, res) => {
       fs.mkdirSync(monthDir, { recursive: true });
     }
 
-    const rawExt = path.extname(originalName);
+    const rawExt = path.extname(originalName).replace(/[^a-zA-Z0-9.]/g, '');
     const mimeKey = String(originalType || '').split(';')[0].trim().toLowerCase();
     const ext = rawExt || EXT_BY_MIME[mimeKey] || '';
-    const fileId = 'file_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+    const fileId = requestedId || ('file_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8));
     const safeName = fileId + ext;
     const destPath = path.join(monthDir, safeName);
 
     const fileStream = fs.createWriteStream(destPath);
+    let aborted = false;
+    const cleanupIncomplete = () => {
+      try { fileStream.destroy(); } catch (_) {}
+      try { if (fs.existsSync(destPath)) fs.unlinkSync(destPath); } catch (_) {}
+    };
+
+    req.on('aborted', () => {
+      aborted = true;
+      cleanupIncomplete();
+    });
+    req.on('error', err => {
+      aborted = true;
+      cleanupIncomplete();
+      if (!res.headersSent) {
+        sendJSON(res, 500, { success: false, error: err.message });
+      }
+    });
+
     req.pipe(fileStream);
 
     fileStream.on('finish', () => {
+      if (aborted) return;
       try {
         const stats = fs.statSync(destPath);
         return sendJSON(res, 200, {
@@ -915,7 +1020,10 @@ const server = http.createServer(async (req, res) => {
     });
 
     fileStream.on('error', err => {
-      return sendJSON(res, 500, { success: false, error: err.message });
+      cleanupIncomplete();
+      if (!res.headersSent) {
+        return sendJSON(res, 500, { success: false, error: err.message });
+      }
     });
     return;
   }
@@ -982,7 +1090,7 @@ const server = http.createServer(async (req, res) => {
           const found = findFile(full);
           if (found) return found;
         } else if (entry.isFile()) {
-          if (entry.name === baseName || entry.name.startsWith(baseId + '.') || entry.name === baseId) {
+          if (entry.name === baseName || (baseId && (entry.name.startsWith(baseId + '.') || entry.name === baseId))) {
             return full;
           }
         }
@@ -1012,6 +1120,28 @@ const server = http.createServer(async (req, res) => {
 
   // Rota padrão -> index.html
   return serveStatic(req, res, path.join(ROOT, 'index.html'));
+  } catch (fatalErr) {
+    console.error('[HTTP ERROR]', fatalErr);
+    if (!res.headersSent && !res.writableEnded) {
+      sendJSON(res, 500, { success: false, error: 'Erro interno do servidor.' });
+    }
+  }
+});
+
+const ERR_LOG_FILE = path.join(DATA_DIR, 'server.err.log');
+function logServerError(kind, err) {
+  try {
+    const msg = `[${new Date().toISOString()}] [${kind}] ${err && err.stack ? err.stack : err}\n`;
+    fs.appendFileSync(ERR_LOG_FILE, msg, 'utf8');
+  } catch (_) {}
+}
+process.on('uncaughtException', err => {
+  console.error('[uncaughtException]', err);
+  logServerError('uncaughtException', err);
+});
+process.on('unhandledRejection', reason => {
+  console.error('[unhandledRejection]', reason);
+  logServerError('unhandledRejection', reason);
 });
 
 // Encontrar endereços IP da máquina

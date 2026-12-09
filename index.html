@@ -209,7 +209,7 @@ body,select,input,option,div,span,h1,h2,h3,h4,p,button,textarea{font-family:'72 
       </div>
       <div><label class='lbl'>Responsável</label><select id='trip-owner' class='inp'></select></div>
       <div><label class='lbl'>Descrição (opcional)</label><textarea id='trip-description' rows='2' placeholder='Detalhes da viagem...' class='inp resize-none'></textarea></div>
-      <div id='trip-error' class='Haden text-xs text-red-600 font-semibold'></div>
+      <div id='trip-error' class='hidden text-xs text-red-600 font-semibold'></div>
       <button type='submit' class='w-full btn btn-g py-3 text-xs'>Salvar viagem</button>
     </form>
   </div>
@@ -217,12 +217,12 @@ body,select,input,option,div,span,h1,h2,h3,h4,p,button,textarea{font-family:'72 
 
 <!-- MODAL: DETALHES / RELATÓRIO (leitura) -->
 <div id='details-modal' class='hidden fixed inset-0 bg-slate-900/40 z-50 items-center justify-center p-4'>
-  <div class='modal-in bg-white rounded-2xl shadow-xl w-full max-w-lg overflow-hidden'>
+  <div class='modal-in bg-white rounded-2xl shadow-xl w-full max-w-2xl overflow-hidden'>
     <div class='bg-[#007A33] px-6 py-5 flex items-center justify-between'>
       <h3 id='details-title' class='text-white font-extrabold text-lg'>Detalhes da viagem</h3>
       <button onclick="closeModal('details-modal')" class='text-white/70 hover:text-white text-2xl leading-none'>&times;</button>
     </div>
-    <div id='details-content' class='p-6 max-h-[70vh] overflow-y-auto'></div>
+    <div id='details-content' class='p-6 max-h-[78vh] overflow-y-auto'></div>
   </div>
 </div>
 
@@ -338,6 +338,24 @@ body,select,input,option,div,span,h1,h2,h3,h4,p,button,textarea{font-family:'72 
   </div>
 </div>
 
+<!-- MODAL: VISUALIZADOR DE ARQUIVOS / ANEXOS -->
+<div id='file-preview-modal' class='hidden fixed inset-0 bg-slate-900/70 z-[60] items-center justify-center p-4'>
+  <div class='modal-in bg-white rounded-2xl shadow-2xl w-full max-w-4xl overflow-hidden flex flex-col max-h-[90vh]'>
+    <div class='bg-[#007A33] px-5 py-4 flex items-center justify-between gap-3 shrink-0'>
+      <div class='min-w-0'>
+        <p class='text-[10px] text-white/70 uppercase tracking-widest font-bold'>Visualização de anexo</p>
+        <h3 id='file-preview-title' class='text-white font-extrabold text-base truncate'>Arquivo</h3>
+      </div>
+      <div class='flex items-center gap-2 shrink-0'>
+        <button type='button' id='file-preview-newtab' class='text-[11px] font-bold uppercase tracking-wider bg-white/15 hover:bg-white/25 text-white px-3 py-1.5 rounded-lg transition-colors cursor-pointer'>Abrir em nova aba</button>
+        <button type='button' id='file-preview-download' class='text-[11px] font-bold uppercase tracking-wider bg-[#C4D600] text-[#004A1F] hover:brightness-95 px-3 py-1.5 rounded-lg transition-all cursor-pointer'>Baixar</button>
+        <button type='button' onclick="closeModal('file-preview-modal')" class='text-white/80 hover:text-white text-2xl leading-none ml-1 cursor-pointer'>&times;</button>
+      </div>
+    </div>
+    <div id='file-preview-body' class='p-4 bg-slate-100 flex-1 overflow-auto flex items-center justify-center min-h-[360px]'></div>
+  </div>
+</div>
+
 <script>
 /* ============================================================
    AGENDA VIBRA — SISTEMA COMPLETO COM FOTOS NOS ÍCONES & MAPA
@@ -345,9 +363,23 @@ body,select,input,option,div,span,h1,h2,h3,h4,p,button,textarea{font-family:'72 
 
 
 /* ===== SINCRONIZAÇÃO EM REDE LOCAL COM O SERVIDOR ===== */
+const KEY_PENDING_SYNC = 'agenda-vibra:pending-sync';
 let _syncing = false;
+let _syncQueued = false;
 let _lastServerUpdated = null;
-let _hasPendingLocalSync = false;
+let _initialSyncCompleted = false;
+let _localMutationVersion = 0;
+let _hasPendingLocalSync = (() => {
+  try { return localStorage.getItem(KEY_PENDING_SYNC) === '1'; } catch { return false; }
+})();
+
+function setPendingLocalSync(flag) {
+  _hasPendingLocalSync = !!flag;
+  try {
+    if (_hasPendingLocalSync) localStorage.setItem(KEY_PENDING_SYNC, '1');
+    else localStorage.removeItem(KEY_PENDING_SYNC);
+  } catch (_) {}
+}
 
 function normalizeTombstoneList(list) {
   const map = new Map();
@@ -396,17 +428,30 @@ function setServerStatus(online, countTrips, countReports) {
     if (txt) txt.textContent = `Servidor Conectado • ${cT} viagens • ${cR} relatórios`;
   } else {
     if (dot) dot.className = 'w-2 h-2 rounded-full bg-amber-400';
-    if (txt) txt.textContent = 'Modo Local (Offline)';
+    if (txt) txt.textContent = _hasPendingLocalSync
+      ? 'Modo Local (Offline • alterações pendentes)'
+      : 'Modo Local (Offline)';
   }
 }
 
 async function syncFromServer(force = false) {
-  if (_syncing) return;
+  if (_syncing) {
+    if (force) _syncQueued = true;
+    return;
+  }
   _syncing = true;
+  const startMutationVersion = _localMutationVersion;
   try {
     const res = await fetch('/api/data', { cache: 'no-store' });
     if (!res.ok) throw new Error('Servidor offline');
     const data = await res.json();
+
+    // Se houve alteração local enquanto buscávamos /api/data, não sobrescreve; re-sincroniza em seguida
+    if (_localMutationVersion !== startMutationVersion) {
+      _syncQueued = true;
+      return;
+    }
+
     setServerStatus(true, (data.trips || []).length, (data.reports || []).length);
 
     if (force || _hasPendingLocalSync || !_lastServerUpdated || data.lastUpdated !== _lastServerUpdated) {
@@ -495,6 +540,22 @@ async function syncFromServer(force = false) {
       });
 
       reports = Array.from(reportMap.values());
+
+      // Garante upload de anexos/fotos pendentes no IndexedDB ou base64 antes de sincronizar relatórios
+      let uploadedPendingFiles = false;
+      for (let idx = 0; idx < reports.length; idx++) {
+        const rep = reports[idx];
+        const tripObj = tripMap.get(rep.tripId || rep.id);
+        const repMonth = (tripObj && tripObj.startDate ? tripObj.startDate.slice(0, 7) : '') || rep.month || (new Date().toISOString().slice(0, 7));
+        const changed = await syncReportFilesToServer(rep, repMonth);
+        if (changed) {
+          uploadedPendingFiles = true;
+          rep.updatedAt = new Date().toISOString();
+          if (!reportsToPush.some(p => (p.tripId || p.id) === (rep.tripId || rep.id))) {
+            reportsToPush.push(rep);
+          }
+        }
+      }
       save(KEY_REPORTS, reports);
 
       // Verifica se há exclusões ou adições locais pendentes de envio ao servidor
@@ -510,24 +571,33 @@ async function syncFromServer(force = false) {
         return !sDel || new Date(d.deletedAt).getTime() > new Date(sDel).getTime();
       });
 
-      if (tripsToPush.length > 0 || reportsToPush.length > 0 || hasPendingDeletedTrips || hasPendingDeletedReports) {
+      if (tripsToPush.length > 0 || reportsToPush.length > 0 || hasPendingDeletedTrips || hasPendingDeletedReports || uploadedPendingFiles) {
         const syncRes = await syncAllToServer(tripsToPush, reportsToPush, localDeletedTrips, localDeletedReports);
-        if (syncRes && syncRes.db) {
+        if (syncRes && syncRes.success && syncRes.db) {
           _lastServerUpdated = syncRes.db.lastUpdated || _lastServerUpdated;
-          _hasPendingLocalSync = false;
+          setPendingLocalSync(false);
+        } else {
+          setPendingLocalSync(true);
         }
       } else {
-        _hasPendingLocalSync = false;
+        setPendingLocalSync(false);
       }
 
+      _initialSyncCompleted = true;
       cleanOrphanReports();
       refresh();
       setServerStatus(true, trips.length, reports.length);
+    } else {
+      _initialSyncCompleted = true;
     }
   } catch (e) {
     setServerStatus(false);
   } finally {
     _syncing = false;
+    if (_syncQueued) {
+      _syncQueued = false;
+      setTimeout(() => syncFromServer(true), 80);
+    }
   }
 }
 
@@ -612,12 +682,13 @@ async function syncReportsToServer(list) {
   return null;
 }
 
-async function saveSingleReportToServer(rep) {
+async function saveSingleReportToServer(rep, trip = null) {
   try {
+    const payload = trip ? { ...rep, trip } : rep;
     const res = await fetch('/api/report', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(rep)
+      body: JSON.stringify(payload)
     });
     if (res.ok) {
       const data = await res.json();
@@ -704,21 +775,27 @@ async function handleBackupImport(e) {
   }
 }
 
-function showToast(msg) {
+let _toastTimer = null;
+function showToast(msg, type = 'success') {
   let toast = $('app-toast');
   if (!toast) {
     toast = document.createElement('div');
     toast.id = 'app-toast';
-    toast.className = 'fixed bottom-5 right-5 z-50 bg-[#007A33] text-white text-xs font-bold px-4 py-3 rounded-xl shadow-lg flex items-center gap-2 transition-all duration-300 opacity-0 pointer-events-none translate-y-2';
     document.body.appendChild(toast);
   }
-  toast.innerHTML = `<span>✓</span> <span>${esc(msg)}</span>`;
-  toast.classList.remove('opacity-0', 'pointer-events-none', 'translate-y-2');
-  toast.classList.add('opacity-100', 'translate-y-0');
-  setTimeout(() => {
+  const bg = type === 'warn' ? 'bg-amber-600' : (type === 'error' ? 'bg-red-600' : 'bg-[#007A33]');
+  const icon = type === 'warn' ? '⚠' : (type === 'error' ? '✕' : '✓');
+  toast.className = `fixed bottom-5 right-5 z-[70] ${bg} text-white text-xs font-bold px-4 py-3 rounded-xl shadow-lg flex items-center gap-2 transition-all duration-300 opacity-0 pointer-events-none translate-y-2 max-w-md`;
+  toast.innerHTML = `<span>${icon}</span> <span>${esc(msg)}</span>`;
+  requestAnimationFrame(() => {
+    toast.classList.remove('opacity-0', 'pointer-events-none', 'translate-y-2');
+    toast.classList.add('opacity-100', 'translate-y-0');
+  });
+  if (_toastTimer) clearTimeout(_toastTimer);
+  _toastTimer = setTimeout(() => {
     toast.classList.remove('opacity-100', 'translate-y-0');
     toast.classList.add('opacity-0', 'pointer-events-none', 'translate-y-2');
-  }, 3500);
+  }, type === 'success' ? 3500 : 5500);
 }
 
 const KEY_TRIPS='agenda-vibra:trips', KEY_REPORTS='agenda-vibra:reports', KEY_USER='agenda-vibra:user', KEY_DELETED_TRIPS='agenda-vibra:deleted-trips', KEY_DELETED_REPORTS='agenda-vibra:deleted-reports';
@@ -992,7 +1069,7 @@ function selectUser(nome){
   if($('reports-month')) $('reports-month').value=reportMonth;
   view='calendar';
   applyView();
-  cleanOrphanReports();
+  if (_initialSyncCompleted) cleanOrphanReports();
   renderCalendar();
   renderReports();
   initMap();
@@ -1310,7 +1387,7 @@ document.addEventListener('click',e=>{
   if(!$('dest-box').contains(e.target)) $('airport-dropdown').classList.add('hidden');
 });
 
-['trip-modal','details-modal','report-modal','day-trips-modal','backup-modal'].forEach(id=>{
+['trip-modal','details-modal','report-modal','day-trips-modal','backup-modal','file-preview-modal'].forEach(id=>{
   const el=$(id);
   if(el) el.addEventListener('click',e=>{if(e.target===e.currentTarget)closeModal(id)});
 });
@@ -1339,6 +1416,8 @@ function openTripModal(trip=null,iso=null){
   openModal('trip-modal');
 }
 
+const emailPorNome = n => Object.keys(EMAILS).find(k => EMAILS[k] === normalizeName(n)) || emailAtual();
+
 $('trip-form').addEventListener('submit',async e=>{
   e.preventDefault();
   if(!currentUser) return;
@@ -1351,14 +1430,15 @@ $('trip-form').addEventListener('submit',async e=>{
   if(!s||!en) return showErr('trip-error','Informe as datas de ida e retorno.');
   if(en<s) return showErr('trip-error','A data de retorno não pode ser anterior à de ida.');
 
+  const selectedOwner = $('trip-owner').value || currentUser;
   const data={
     title,
     startDate:s,
     endDate:en,
     startTime:$('start-time').value,
     endTime:$('end-time').value,
-    owner:$('trip-owner').value || currentUser,
-    ownerEmail:emailAtual(),
+    owner:selectedOwner,
+    ownerEmail:emailPorNome(selectedOwner),
     description:$('trip-description').value.trim(),
     createdBy:old?.createdBy||currentUser,
     updatedAt:new Date().toISOString()
@@ -1368,6 +1448,7 @@ $('trip-form').addEventListener('submit',async e=>{
   if(submitBtn){ submitBtn.disabled=true; submitBtn.textContent='Salvando...'; }
 
   try{
+    _localMutationVersion++;
     const id=editId||uid('trip');
     const newTrip={id,...data};
     const next=[...trips.filter(t=>t.id!==id),newTrip];
@@ -1381,12 +1462,16 @@ $('trip-form').addEventListener('submit',async e=>{
     if(!saved||!saved.success){
       saved=await syncTripsToServer(next);
     }
-    if(!saved||!saved.success){
-      _hasPendingLocalSync=true;
+    if(saved&&saved.success){
+      setPendingLocalSync(false);
+      closeModal('trip-modal');
+      showToast('Viagem salva com sucesso!');
+    }else{
+      setPendingLocalSync(true);
+      setServerStatus(false);
+      closeModal('trip-modal');
+      showToast('Servidor offline: viagem salva localmente neste navegador. Inicie/conecte o servidor para gravar definitivamente.', 'warn');
     }
-
-    closeModal('trip-modal');
-    showToast('Viagem salva com sucesso!');
   }catch(err){
     console.error(err);
     showErr('trip-error','Não foi possível salvar a viagem.');
@@ -1446,6 +1531,7 @@ function editTrip(id){
 }
 
 async function persistTripDeletion(id){
+  _localMutationVersion++;
   reports.filter(r=>(r.tripId===id||r.id===id)).forEach(r=>[...(r.photos||[]),...(r.attachments||[])].forEach(f=>{if(f.id)delFile(f.id)}));
   const nt=trips.filter(x=>x.id!==id);
   const nr=reports.filter(r=>r.tripId!==id&&r.id!==id);
@@ -1460,7 +1546,7 @@ async function persistTripDeletion(id){
 
   const serverRes=await deleteTripOnServer(id);
   if(!serverRes||!serverRes.success){
-    _hasPendingLocalSync=true;
+    setPendingLocalSync(true);
   }
 }
 
@@ -1606,23 +1692,14 @@ async function deleteTripFromDay(id, iso){
 
 /* ===== LIMPEZA E EXCLUSÃO DE RELATÓRIOS ===== */
 function cleanOrphanReports(){
-  if(!Array.isArray(trips) || !Array.isArray(reports)) return;
+  if(!_initialSyncCompleted || !Array.isArray(trips) || !Array.isArray(reports)) return;
   const validTripIds = new Set(trips.map(t => t.id));
   const orphans = reports.filter(r => {
     const k = r.tripId || r.id;
     return !validTripIds.has(k);
   });
   if(orphans.length > 0){
-    console.warn('Removendo relatórios órfãos cuja viagem foi excluída do calendário:', orphans.length);
-    const deletedAt = new Date().toISOString();
-    orphans.forEach(r => {
-      const k = r.tripId || r.id;
-      [...(r.photos || []), ...(r.attachments || [])].forEach(f => {
-        if(f && f.id) delFile(f.id);
-      });
-      recordLocalTombstone(KEY_DELETED_REPORTS, k, deletedAt);
-      deleteReportOnServer(k);
-    });
+    console.warn('Removendo relatórios órfãos locais cuja viagem não existe no calendário:', orphans.length);
     reports = reports.filter(r => validTripIds.has(r.tripId || r.id));
     save(KEY_REPORTS, reports);
   }
@@ -1637,6 +1714,7 @@ async function deleteReport(id){
   if(!confirm(`Excluir o relatório de "${tripName}"? Esta ação removerá as informações, fotos e anexos do relatório.`)) return;
 
   try {
+    _localMutationVersion++;
     [...(r.photos || []), ...(r.attachments || [])].forEach(f => {
       if(f && f.id) delFile(f.id);
     });
@@ -1653,7 +1731,7 @@ async function deleteReport(id){
 
     const serverRes = await deleteReportOnServer(targetId);
     if (!serverRes || !serverRes.success) {
-      _hasPendingLocalSync = true;
+      setPendingLocalSync(true);
     }
 
     showToast('Relatório excluído com sucesso!');
@@ -1698,11 +1776,17 @@ function openReportModal(tripId){
     $('report-notes').value=r.notes||'';
     Promise.all((r.photos||[]).map(fileURL)).then(urls=>{
       $('photo-preview').innerHTML=urls.map((u,i)=>u
-        ? `<img src='${u}' class='thumb' alt='${esc(r.photos[i].name)}'>`
+        ? `<img src='${esc(u)}' class='thumb border border-slate-200' alt='${esc(r.photos[i].name)}'>`
         : `<div class='thumb bg-slate-100 border border-slate-200 flex items-center justify-center text-[10px] text-slate-400 text-center p-1'>Indisponível</div>`
       ).join('');
     });
-    $('file-preview').innerHTML=(r.attachments||[]).map(a=>`<div class='bg-slate-50 rounded-lg px-3 py-2 text-xs'>📎 ${esc(a.name)}${a.size?' ('+fmtSize(a.size)+')':''}</div>`).join('');
+    Promise.all((r.attachments||[]).map(fileURL)).then(urls=>{
+      $('file-preview').innerHTML=(r.attachments||[]).map((a,i)=>{
+        const u=urls[i];
+        const thumb=(u && isImageFile(a))?`<img src='${esc(u)}' class='w-8 h-8 rounded object-cover border border-slate-200 shrink-0' alt=''>`:'';
+        return `<div class='bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-xs flex items-center gap-2'>${thumb}<span class='truncate'>📎 ${esc(a.name)}${a.size?' ('+fmtSize(a.size)+')':''}</span></div>`;
+      }).join('');
+    });
   }
   closeModal('details-modal');
   openModal('report-modal');
@@ -1741,6 +1825,69 @@ const delFile = id => {
 };
 const fmtSize=b=>b>=1048576?(b/1048576).toFixed(1).replace('.',',')+' MB':Math.max(1,Math.round(b/1024))+' KB';
 const _blobUrlCache = new Map();
+const MIME_BY_EXT = {
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif',
+  webp: 'image/webp', bmp: 'image/bmp', svg: 'image/svg+xml',
+  pdf: 'application/pdf', txt: 'text/plain', csv: 'text/csv', json: 'application/json',
+  xml: 'application/xml', zip: 'application/zip',
+  doc: 'application/msword',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xls: 'application/vnd.ms-excel',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  ppt: 'application/vnd.ms-powerpoint',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+};
+function guessMimeType(name = '', fallback = '') {
+  if (fallback && fallback !== 'application/octet-stream') return fallback;
+  const ext = String(name || '').split('.').pop().toLowerCase();
+  return MIME_BY_EXT[ext] || fallback || 'application/octet-stream';
+}
+function isImageFile(f) {
+  const t = String(f?.type || '').toLowerCase();
+  if (t.startsWith('image/')) return true;
+  const ext = String(f?.name || f?.url || '').split('?')[0].split('.').pop().toLowerCase();
+  return ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg'].includes(ext);
+}
+function isPdfFile(f) {
+  const t = String(f?.type || '').toLowerCase();
+  if (t === 'application/pdf') return true;
+  const ext = String(f?.name || f?.url || '').split('?')[0].split('.').pop().toLowerCase();
+  return ext === 'pdf';
+}
+function isTextFile(f) {
+  const t = String(f?.type || '').toLowerCase();
+  if (t.startsWith('text/') || t === 'application/json' || t === 'application/xml') return true;
+  const ext = String(f?.name || f?.url || '').split('?')[0].split('.').pop().toLowerCase();
+  return ['txt', 'csv', 'json', 'xml', 'log', 'md'].includes(ext);
+}
+function blobToObjectURL(blob, f) {
+  if (!blob) return '';
+  const key = (f && f.id) ? ('idb:' + f.id) : '';
+  if (key && _blobUrlCache.has(key)) return _blobUrlCache.get(key);
+  const expectedMime = guessMimeType(f?.name, f?.type || blob.type);
+  const typedBlob = (!blob.type || blob.type === 'application/octet-stream') && expectedMime !== 'application/octet-stream'
+    ? new Blob([blob], { type: expectedMime })
+    : blob;
+  const blobUrl = URL.createObjectURL(typedBlob);
+  if (key) _blobUrlCache.set(key, blobUrl);
+  return blobUrl;
+}
+function dataURLToBlob(dataUrl, fallbackType = '') {
+  const comma = dataUrl.indexOf(',');
+  if (comma === -1) return null;
+  const header = dataUrl.slice(0, comma);
+  const body = dataUrl.slice(comma + 1);
+  const mimeMatch = header.match(/data:([^;]+)/i);
+  const mime = (mimeMatch && mimeMatch[1]) || fallbackType || 'application/octet-stream';
+  const isBase64 = /;base64/i.test(header);
+  if (isBase64) {
+    const bin = atob(body);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: mime });
+  }
+  return new Blob([decodeURIComponent(body)], { type: mime });
+}
 function normalizeUploadUrl(rawUrl) {
   if (!rawUrl || typeof rawUrl !== 'string') return '';
   if (rawUrl.startsWith('data:') || rawUrl.startsWith('blob:')) return rawUrl;
@@ -1752,22 +1899,8 @@ function dataURLToBlobURL(dataUrl, cacheKey = '') {
   const key = cacheKey || dataUrl.slice(0, 128) + ':' + dataUrl.length;
   if (_blobUrlCache.has(key)) return _blobUrlCache.get(key);
   try {
-    const comma = dataUrl.indexOf(',');
-    if (comma === -1) return dataUrl;
-    const header = dataUrl.slice(0, comma);
-    const body = dataUrl.slice(comma + 1);
-    const mimeMatch = header.match(/data:([^;]+)/i);
-    const mime = mimeMatch ? mimeMatch[1] : 'application/octet-stream';
-    const isBase64 = /;base64/i.test(header);
-    let blob;
-    if (isBase64) {
-      const bin = atob(body);
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      blob = new Blob([bytes], { type: mime });
-    } else {
-      blob = new Blob([decodeURIComponent(body)], { type: mime });
-    }
+    const blob = dataURLToBlob(dataUrl);
+    if (!blob) return dataUrl;
     const blobUrl = URL.createObjectURL(blob);
     _blobUrlCache.set(key, blobUrl);
     return blobUrl;
@@ -1805,7 +1938,7 @@ async function fileURL(f){
       if(f.id){
         try{
           const b = await getFile(f.id);
-          if(b) return URL.createObjectURL(b);
+          if(b) return blobToObjectURL(b, f);
         }catch(_){}
       }
       if(res.networkError) return directUrl;
@@ -1833,36 +1966,82 @@ async function fileURL(f){
     // Fallback: tentar recuperar do IndexedDB local
     try{
       const b = await getFile(f.id);
-      if(b) return URL.createObjectURL(b);
+      if(b) return blobToObjectURL(b, f);
     }catch(_){}
   }
   return '';
 }
-const toData = async (f, month) => {
-  try {
-    let uploadUrl = '/api/upload?name=' + encodeURIComponent(f.name) + '&type=' + encodeURIComponent(f.type);
-    if (month) uploadUrl += '&month=' + encodeURIComponent(month);
-    const res = await fetch(uploadUrl, {
-      method: 'POST',
-      body: f
-    });
-    if (res.ok) {
-      const info = await res.json();
-      return { id: info.id, name: f.name, type: f.type, size: f.size, url: info.url, month: info.month || month };
+async function uploadBlobToServer(blob, name, type, month, requestedId = '') {
+  let uploadUrl = '/api/upload?name=' + encodeURIComponent(name || 'arquivo') + '&type=' + encodeURIComponent(type || 'application/octet-stream');
+  if (month) uploadUrl += '&month=' + encodeURIComponent(month);
+  if (requestedId) uploadUrl += '&id=' + encodeURIComponent(requestedId);
+  const res = await fetch(uploadUrl, {
+    method: 'POST',
+    body: blob
+  });
+  if (!res.ok) throw new Error('Falha no upload (' + res.status + ')');
+  return await res.json();
+}
+async function syncReportFilesToServer(rep, month) {
+  if (!rep) return false;
+  let changed = false;
+  const targetMonth = month || rep.month || (new Date().toISOString().slice(0, 7));
+  const lists = [rep.photos || [], rep.attachments || []];
+  for (const list of lists) {
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      if (!item) continue;
+      const curUrl = normalizeUploadUrl(item.url);
+      let existsOnServer = false;
+      if (curUrl && curUrl.startsWith('/uploads/')) {
+        const chk = await checkServerFileExists(curUrl);
+        if (chk.networkError) return changed; // servidor offline, tenta depois
+        existsOnServer = chk.ok;
+      }
+      if (!existsOnServer) {
+        let blobToUpload = null;
+        if (item.id) {
+          try { blobToUpload = await getFile(item.id); } catch (_) {}
+        }
+        if (!blobToUpload && item.data && typeof item.data === 'string' && item.data.startsWith('data:')) {
+          try { blobToUpload = dataURLToBlob(item.data, item.type); } catch (_) {}
+        }
+        if (blobToUpload) {
+          try {
+            const info = await uploadBlobToServer(blobToUpload, item.name || 'arquivo', item.type || blobToUpload.type, item.month || targetMonth, item.id || '');
+            item.id = info.id;
+            item.url = info.url;
+            item.month = info.month || targetMonth;
+            if (!item.size && info.size) item.size = info.size;
+            if (item.data) delete item.data;
+            changed = true;
+          } catch (err) {
+            console.warn('Falha ao reenviar arquivo pendente ao servidor:', item.name, err);
+          }
+        }
+      }
     }
+  }
+  return changed;
+}
+const toData = async (f, month) => {
+  const fileId = uid('file');
+  const mime = guessMimeType(f.name, f.type);
+  try {
+    const info = await uploadBlobToServer(f, f.name, mime, month, fileId);
+    return { id: info.id, name: f.name, type: mime, size: f.size, url: info.url, month: info.month || month };
   } catch (err) {
     console.warn('Fallback para armazenamento local:', err);
   }
-  const id = uid('file');
-  await putFile(id, f);
-  return { id, name: f.name, type: f.type, size: f.size, month };
+  await putFile(fileId, f);
+  return { id: fileId, name: f.name, type: mime, size: f.size, month };
 };
 const sizeOf=list=>list.reduce((a,f)=>a+(f.size||0),0);
 
 function updateSizeInfo(){
   const el=$('size-info'); if(!el) return;
   const tripId=$('report-trip-id').value;
-  const old=reports.find(r=>r.tripId===tripId);
+  const old=reports.find(r=>r.tripId===tripId||r.id===tripId);
   const novos=[...$('report-photos').files,...$('report-files').files];
   const usado=sizeOf([...(old?.photos||[]),...(old?.attachments||[])])+sizeOf(novos);
   const grande=novos.find(f=>f.size>MAX_FILE);
@@ -1905,6 +2084,7 @@ $('report-form').addEventListener('submit',async e=>{
   const savedIds=[];
 
   try{
+    _localMutationVersion++;
     const old=oldRep;
     const tripMonth=(targetTrip?.startDate?targetTrip.startDate.slice(0,7):'')||(new Date().toISOString().slice(0,7));
     const photos=[],attachments=[];
@@ -1927,6 +2107,9 @@ $('report-form').addEventListener('submit',async e=>{
       updatedAt:new Date().toISOString()
     };
 
+    // Tenta enviar quaisquer anexos antigos que ainda estejam apenas no IndexedDB/base64
+    await syncReportFilesToServer(rep, tripMonth);
+
     reportMonth=tripMonth;
     clearLocalTombstone(KEY_DELETED_REPORTS,tripId);
     const next=[...reports.filter(r=>r.tripId!==tripId&&r.id!==tripId),rep];
@@ -1934,10 +2117,10 @@ $('report-form').addEventListener('submit',async e=>{
     reports=next;
     refresh();
 
-    // Salvar diretamente no servidor com confirmação
+    // Salvar diretamente no servidor com confirmação (envia viagem vinculada para evitar descarte)
     let savedOnServer = false;
     try {
-      const serverRes = await saveSingleReportToServer(rep);
+      const serverRes = await saveSingleReportToServer(rep, targetTrip);
       if (serverRes && serverRes.success) {
         savedOnServer = true;
       }
@@ -1945,16 +2128,25 @@ $('report-form').addEventListener('submit',async e=>{
 
     if (!savedOnServer) {
       try {
+        await saveSingleTripToServer(targetTrip);
         const syncRes = await syncReportsToServer(next);
-        if (!syncRes || !syncRes.success) _hasPendingLocalSync = true;
-      } catch (_) {
-        _hasPendingLocalSync = true;
-      }
+        if (syncRes && syncRes.success) savedOnServer = true;
+      } catch (_) {}
     }
 
-    closeModal('report-modal');
-    $('report-photos').value='';$('report-files').value='';
-    showToast('Relatório salvo com sucesso!');
+    const hasLocalOnlyFiles = [...rep.photos, ...rep.attachments].some(x => !x.url || !String(x.url).startsWith('/uploads/'));
+    if (savedOnServer && !hasLocalOnlyFiles) {
+      setPendingLocalSync(false);
+      closeModal('report-modal');
+      $('report-photos').value='';$('report-files').value='';
+      showToast('Relatório salvo com sucesso!');
+    } else {
+      setPendingLocalSync(true);
+      if (!savedOnServer) setServerStatus(false);
+      closeModal('report-modal');
+      $('report-photos').value='';$('report-files').value='';
+      showToast('Servidor offline: relatório e anexos salvos localmente. Conecte ao servidor para sincronizar.', 'warn');
+    }
   }catch(err){
     console.error(err);
     savedIds.forEach(delFile);
@@ -1969,6 +2161,83 @@ $('report-form').addEventListener('submit',async e=>{
 
 const block=(t,v)=>v?`<div class='mb-4'><p class='lbl'>${t}</p><p class='text-sm text-slate-600 whitespace-pre-wrap'>${esc(v)}</p></div>`:'';
 
+let _currentViewFiles = [];
+
+function triggerDownloadUrl(url, filename) {
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename || 'arquivo';
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => a.remove(), 200);
+}
+
+function openReportFileNewTab(idx) {
+  const entry = _currentViewFiles[idx];
+  if (!entry || !entry.url) return;
+  const win = window.open(entry.url, '_blank');
+  if (!win) {
+    const a = document.createElement('a');
+    a.href = entry.url;
+    a.target = '_blank';
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => a.remove(), 200);
+  }
+}
+
+function downloadReportFile(idx) {
+  const entry = _currentViewFiles[idx];
+  if (!entry || !entry.url) return;
+  triggerDownloadUrl(entry.dlUrl || entry.url, entry.file?.name || 'arquivo');
+}
+
+async function previewReportFile(idx) {
+  const entry = _currentViewFiles[idx];
+  if (!entry || !entry.url) return;
+  const f = entry.file || {};
+  const u = entry.url;
+  const titleEl = $('file-preview-title');
+  const bodyEl = $('file-preview-body');
+  const btnNewTab = $('file-preview-newtab');
+  const btnDownload = $('file-preview-download');
+
+  if (titleEl) titleEl.textContent = f.name || 'Arquivo';
+  if (btnNewTab) btnNewTab.onclick = () => openReportFileNewTab(idx);
+  if (btnDownload) btnDownload.onclick = () => downloadReportFile(idx);
+
+  if (bodyEl) {
+    if (isImageFile(f)) {
+      bodyEl.innerHTML = `<img src='${esc(u)}' alt='${esc(f.name)}' class='max-w-full max-h-[74vh] object-contain rounded-lg shadow-sm bg-white'>`;
+    } else if (isPdfFile(f)) {
+      bodyEl.innerHTML = `<iframe src='${esc(u)}' class='w-full h-[74vh] rounded-lg border border-slate-200 bg-white' title='${esc(f.name)}'></iframe>`;
+    } else if (isTextFile(f)) {
+      bodyEl.innerHTML = `<div class='w-full text-center text-xs text-slate-500'>Carregando visualização...</div>`;
+      try {
+        const resp = await fetch(u);
+        const txt = await resp.text();
+        bodyEl.innerHTML = `<pre class='w-full max-h-[72vh] overflow-auto bg-white border border-slate-200 rounded-xl p-4 text-xs text-slate-700 whitespace-pre-wrap break-words font-mono'>${esc(txt)}</pre>`;
+      } catch (_) {
+        bodyEl.innerHTML = `<div class='text-center p-6'><p class='text-sm font-bold text-slate-700 mb-3'>Não foi possível pré-visualizar este arquivo no navegador.</p><button type='button' onclick='downloadReportFile(${idx})' class='btn btn-g'>Baixar arquivo</button></div>`;
+      }
+    } else {
+      bodyEl.innerHTML = `
+        <div class='bg-white border border-slate-200 rounded-2xl p-8 text-center max-w-md shadow-xs'>
+          <div class='w-14 h-14 mx-auto mb-3 rounded-full bg-slate-100 flex items-center justify-center text-2xl'>📎</div>
+          <p class='text-sm font-extrabold text-slate-800 break-all mb-1'>${esc(f.name || 'Anexo')}</p>
+          <p class='text-xs text-slate-500 mb-5'>Este formato não possui pré-visualização direta no navegador. Clique abaixo para abrir ou baixar o arquivo.</p>
+          <div class='flex items-center justify-center gap-2 flex-wrap'>
+            <button type='button' onclick='openReportFileNewTab(${idx})' class='btn btn-o'>Abrir em nova aba</button>
+            <button type='button' onclick='downloadReportFile(${idx})' class='btn btn-g'>Baixar arquivo</button>
+          </div>
+        </div>`;
+    }
+  }
+  openModal('file-preview-modal');
+}
+
 async function viewReport(id){
   const r=reports.find(x=>(x.id===id||x.tripId===id));
   if(!r) return;
@@ -1976,6 +2245,17 @@ async function viewReport(id){
   const attUrls=await Promise.all((r.attachments||[]).map(fileURL));
   const t=trips.find(x=>x.id===(r.tripId||r.id));
   const normalizedOwner = normalizeName(t?.owner||r.author);
+
+  _currentViewFiles = [];
+  const registerFile = (file, url) => {
+    if (!url) return -1;
+    const dlUrl = url.startsWith('/uploads/')
+      ? (url + (url.includes('?') ? '&' : '?') + 'filename=' + encodeURIComponent(file?.name || 'arquivo'))
+      : url;
+    const idx = _currentViewFiles.length;
+    _currentViewFiles.push({ file, url, dlUrl });
+    return idx;
+  };
 
   $('details-title').textContent='Relatório de viagem';
   $('details-content').innerHTML=`
@@ -1993,24 +2273,43 @@ async function viewReport(id){
     ${block('Observações',r.notes)}
     <p class='lbl'>Fotos</p>
     <div class='flex flex-wrap gap-2 mb-4'>
-      ${(r.photos||[]).length?r.photos.map((p,i)=>photoUrls[i]
-        ? `<a href='${photoUrls[i]}' target='_blank' rel='noopener noreferrer' title='Clique para abrir foto ampliada'><img src='${photoUrls[i]}' class='thumb border border-slate-200 hover:opacity-90 transition-opacity' alt='${esc(p.name)}'></a>`
-        : `<div class='thumb bg-slate-100 border border-slate-200 flex items-center justify-center text-[10px] text-slate-400 text-center p-1' title='Arquivo não encontrado no servidor ou navegador'>Foto indisponível</div>`
-      ).join(''):'<span class="text-xs text-slate-400 italic">Nenhuma foto anexada.</span>'}
+      ${(r.photos||[]).length?r.photos.map((p,i)=>{
+        const u = photoUrls[i];
+        if(!u){
+          return `<div class='thumb bg-slate-100 border border-slate-200 flex items-center justify-center text-[10px] text-slate-400 text-center p-1' title='Arquivo não encontrado no servidor ou navegador'>Foto indisponível</div>`;
+        }
+        const fIdx = registerFile(p, u);
+        return `<button type='button' onclick='previewReportFile(${fIdx})' title='Clique para visualizar foto ampliada' class='group relative rounded-lg overflow-hidden border border-slate-200 hover:border-[#007A33] cursor-pointer transition-all'>
+          <img src='${esc(u)}' class='thumb group-hover:opacity-90 transition-opacity' alt='${esc(p.name)}'>
+        </button>`;
+      }).join(''):'<span class="text-xs text-slate-400 italic">Nenhuma foto anexada.</span>'}
     </div>
     <p class='lbl'>Anexos</p>
-    <div class='space-y-1.5 mb-5'>
+    <div class='space-y-2 mb-5'>
       ${(r.attachments||[]).length?r.attachments.map((a,i)=>{
         const u=attUrls[i];
         if(!u){
           return `<div class='flex items-center justify-between bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-xs text-slate-400'><span>📎 ${esc(a.name)}${a.size?' ('+fmtSize(a.size)+')':''}</span><span class='text-[10px] font-bold uppercase tracking-wider ml-2'>Indisponível</span></div>`;
         }
-        const dlUrl=u.startsWith('/uploads/')?(u+(u.includes('?')?'&':'?')+'filename='+encodeURIComponent(a.name)):u;
-        return `<div class='flex items-center justify-between gap-2 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg px-3 py-2 text-xs font-semibold text-slate-700 transition-colors'>
-          <a href='${u}' target='_blank' rel='noopener noreferrer' class='flex-1 min-w-0 truncate hover:text-[#007A33]' title='Clique para abrir arquivo'>📎 ${esc(a.name)}${a.size?' ('+fmtSize(a.size)+')':''}</a>
-          <div class='flex items-center gap-2 shrink-0'>
-            <a href='${u}' target='_blank' rel='noopener noreferrer' class='text-[10px] text-slate-600 hover:text-[#007A33] font-bold uppercase tracking-wider px-2 py-1 rounded border border-slate-200 bg-white'>Abrir</a>
-            <a href='${dlUrl}' download='${esc(a.name)}' class='text-[10px] text-[#007A33] hover:underline font-bold uppercase tracking-wider'>Baixar</a>
+        const fIdx = registerFile(a, u);
+        const canPreview = isImageFile(a) || isPdfFile(a) || isTextFile(a);
+        const thumbHtml = isImageFile(a)
+          ? `<img src='${esc(u)}' alt='${esc(a.name)}' class='w-10 h-10 rounded-md object-cover border border-slate-200 shrink-0 bg-white'>`
+          : (isPdfFile(a)
+            ? `<div class='w-10 h-10 rounded-md bg-red-50 border border-red-200 text-red-600 flex items-center justify-center text-[10px] font-extrabold shrink-0'>PDF</div>`
+            : `<div class='w-10 h-10 rounded-md bg-white border border-slate-200 text-slate-500 flex items-center justify-center text-sm shrink-0'>📎</div>`);
+        return `<div class='flex items-center justify-between gap-2.5 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-xl px-3 py-2 text-xs font-semibold text-slate-700 transition-colors'>
+          <button type='button' onclick='${canPreview ? `previewReportFile(${fIdx})` : `openReportFileNewTab(${fIdx})`}' class='flex items-center gap-2.5 flex-1 min-w-0 text-left hover:text-[#007A33] cursor-pointer' title='Clique para abrir anexo'>
+            ${thumbHtml}
+            <div class='min-w-0 flex-1'>
+              <p class='truncate font-bold text-slate-800'>${esc(a.name)}</p>
+              ${a.size?`<p class='text-[10px] text-slate-400 font-semibold'>${fmtSize(a.size)}</p>`:''}
+            </div>
+          </button>
+          <div class='flex items-center gap-1.5 shrink-0'>
+            ${canPreview ? `<button type='button' onclick='previewReportFile(${fIdx})' class='text-[10px] text-white bg-[#007A33] hover:bg-[#00622a] font-bold uppercase tracking-wider px-2.5 py-1.5 rounded-lg cursor-pointer transition-colors'>Visualizar</button>` : ''}
+            <button type='button' onclick='openReportFileNewTab(${fIdx})' class='text-[10px] text-slate-600 hover:text-[#007A33] font-bold uppercase tracking-wider px-2 py-1.5 rounded-lg border border-slate-200 bg-white cursor-pointer'>Abrir</button>
+            <button type='button' onclick='downloadReportFile(${fIdx})' class='text-[10px] text-[#007A33] hover:underline font-bold uppercase tracking-wider px-1.5 py-1.5 cursor-pointer'>Baixar</button>
           </div>
         </div>`;
       }).join(''):'<span class="text-xs text-slate-400 italic">Nenhum anexo.</span>'}
@@ -2265,7 +2564,8 @@ Object.assign(window,{
   quickSelect,
   setReportMonth,changeReportMonth,setReportMonthToday,toggleReportAllMonths,
   openDayTripsModal,editTripFromDay,openTripDetailsFromDay,deleteTripFromDay,
-  deleteReport,deleteCurrentReport,cleanOrphanReports
+  deleteReport,deleteCurrentReport,cleanOrphanReports,
+  previewReportFile,openReportFileNewTab,downloadReportFile
 });
 
 /* Inicialização */
