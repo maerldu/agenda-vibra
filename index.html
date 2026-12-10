@@ -557,6 +557,7 @@ async function syncFromServer(force = false) {
         }
       }
       save(KEY_REPORTS, reports);
+      if (_localMutationVersion !== startMutationVersion) _syncQueued = true; // houve edição durante a sincronização: refaz em seguida
 
       // Verifica se há exclusões ou adições locais pendentes de envio ao servidor
       const serverDeletedTripMap = new Map(serverDeletedTrips.map(d => [d.id, d.deletedAt]));
@@ -609,12 +610,13 @@ async function syncTripsToServer(list) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ trips: list, deletedTrips })
     });
+    if (!res.ok) noteApiFailure('Enviar viagens', res);
     if (res.ok) {
       const data = await res.json();
       if (data.lastUpdated) _lastServerUpdated = data.lastUpdated;
       return data;
     }
-  } catch (e) { console.warn('Falha ao enviar viagens ao servidor:', e); }
+  } catch (e) { noteApiFailure('Enviar viagens', null); console.warn('Falha ao enviar viagens ao servidor:', e); }
   return null;
 }
 
@@ -653,13 +655,14 @@ async function saveSingleTripToServer(trip) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(trip)
     });
+    if (!res.ok) noteApiFailure('Salvar viagem', res);
     if (res.ok) {
       const data = await res.json();
       if (data.lastUpdated) _lastServerUpdated = data.lastUpdated;
       setServerStatus(true, data.count, reports.length);
       return data;
     }
-  } catch (e) {
+  } catch (e) { noteApiFailure('Salvar viagem', null);
     console.warn('Falha ao salvar viagem individual no servidor:', e);
   }
   return null;
@@ -673,12 +676,13 @@ async function syncReportsToServer(list) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ reports: list, deletedReports })
     });
+    if (!res.ok) noteApiFailure('Enviar relatórios', res);
     if (res.ok) {
       const data = await res.json();
       if (data.lastUpdated) _lastServerUpdated = data.lastUpdated;
       return data;
     }
-  } catch (e) { console.warn('Falha ao enviar relatórios ao servidor:', e); }
+  } catch (e) { noteApiFailure('Enviar relatórios', null); console.warn('Falha ao enviar relatórios ao servidor:', e); }
   return null;
 }
 
@@ -690,13 +694,14 @@ async function saveSingleReportToServer(rep, trip = null) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
     });
+    if (!res.ok) noteApiFailure('Salvar relatório', res);
     if (res.ok) {
       const data = await res.json();
       if (data.lastUpdated) _lastServerUpdated = data.lastUpdated;
       setServerStatus(true, trips.length, data.count);
       return data;
     }
-  } catch (e) {
+  } catch (e) { noteApiFailure('Salvar relatório', null);
     console.warn('Falha ao salvar relatório único no servidor:', e);
   }
   return null;
@@ -775,6 +780,12 @@ async function handleBackupImport(e) {
   }
 }
 
+let _lastApiError = '';
+function noteApiFailure(label, res) {
+  _lastApiError = label + (res && res.status ? ' (HTTP ' + res.status + ')' : ' (sem resposta do servidor)');
+  console.warn('Falha de API:', _lastApiError);
+}
+const apiReason = () => _lastApiError ? ' Motivo: ' + _lastApiError + '.' : '';
 let _toastTimer = null;
 function showToast(msg, type = 'success') {
   let toast = $('app-toast');
@@ -800,7 +811,26 @@ function showToast(msg, type = 'success') {
 
 const KEY_TRIPS='agenda-vibra:trips', KEY_REPORTS='agenda-vibra:reports', KEY_USER='agenda-vibra:user', KEY_DELETED_TRIPS='agenda-vibra:deleted-trips', KEY_DELETED_REPORTS='agenda-vibra:deleted-reports';
 const load=k=>{try{return JSON.parse(localStorage.getItem(k))||[]}catch{return[]}};
-const save=(k,v)=>localStorage.setItem(k,JSON.stringify(v));
+const save=(k,v)=>{
+  try{ localStorage.setItem(k,JSON.stringify(v)); return true; }
+  catch(err){
+    console.warn('localStorage cheio ao gravar',k,err);
+    try{
+      // remove base64 legado de arquivos que já estão no servidor e tenta de novo
+      const slim=Array.isArray(v)?v.map(x=>{
+        if(!x||typeof x!=='object') return x;
+        const c={...x};
+        ['photos','attachments'].forEach(f=>{ if(Array.isArray(c[f])) c[f]=c[f].map(a=>(a&&a.data&&a.url&&String(a.url).startsWith('/uploads/'))?(({data,...r})=>r)(a):a); });
+        return c;
+      }):v;
+      localStorage.setItem(k,JSON.stringify(slim));
+      return true;
+    }catch(e2){
+      try{ showToast('Memória do navegador cheia: não foi possível guardar uma cópia local. Os dados seguem para o servidor.','error'); }catch(_){}
+      return false;
+    }
+  }
+};
 
 /* =====  E-MAILS (e-mail corporativo -> nome na agenda)  ===== */
 const EMAILS={
@@ -1470,7 +1500,7 @@ $('trip-form').addEventListener('submit',async e=>{
       setPendingLocalSync(true);
       setServerStatus(false);
       closeModal('trip-modal');
-      showToast('Servidor offline: viagem salva localmente neste navegador. Inicie/conecte o servidor para gravar definitivamente.', 'warn');
+      showToast('Viagem salva só neste navegador (não chegou ao servidor).'+apiReason()+' Será reenviada automaticamente.', 'warn');
     }
   }catch(err){
     console.error(err);
@@ -1891,9 +1921,12 @@ function dataURLToBlob(dataUrl, fallbackType = '') {
 function normalizeUploadUrl(rawUrl) {
   if (!rawUrl || typeof rawUrl !== 'string') return '';
   if (rawUrl.startsWith('data:') || rawUrl.startsWith('blob:')) return rawUrl;
-  const idx = rawUrl.indexOf('/uploads/');
-  if (idx !== -1) return rawUrl.slice(idx);
-  return rawUrl;
+  let u = rawUrl;
+  const idx = u.indexOf('/uploads/');
+  if (idx !== -1) u = u.slice(idx);
+  else return u;
+  try { u = encodeURI(decodeURI(u)); } catch (_) {}
+  return u;
 }
 function dataURLToBlobURL(dataUrl, cacheKey = '') {
   const key = cacheKey || dataUrl.slice(0, 128) + ':' + dataUrl.length;
@@ -1908,10 +1941,22 @@ function dataURLToBlobURL(dataUrl, cacheKey = '') {
     return dataUrl;
   }
 }
+const _fileCheckCache = new Map();
 async function checkServerFileExists(url) {
+  const cached = _fileCheckCache.get(url);
+  if (cached && Date.now() - cached.t < 30000) return cached.v;
+  const done = v => { if (!v.networkError) _fileCheckCache.set(url, { t: Date.now(), v }); return v; };
   try {
-    const check = await fetch(url, { method: 'HEAD', cache: 'no-store' });
-    return { ok: check.ok, networkError: false };
+    let r = await fetch(url, { method: 'HEAD', cache: 'no-store' });
+    // Servidores simples costumam não aceitar HEAD (405/501/400): confirma com um GET de 1 byte
+    if (r.status === 405 || r.status === 501 || r.status === 400 || r.status === 403) {
+      r = await fetch(url, { method: 'GET', headers: { Range: 'bytes=0-0' }, cache: 'no-store' });
+    }
+    if (r.status === 404 || r.status === 410) return done({ ok: false, networkError: false });
+    const ct = String((r.headers && r.headers.get && r.headers.get('content-type')) || '').toLowerCase();
+    // Servidor devolvendo a página HTML no lugar do arquivo = arquivo inexistente
+    if (r.ok && ct.startsWith('text/html') && !/\.html?($|\?)/i.test(url)) return done({ ok: false, networkError: false });
+    return done({ ok: r.ok || r.status === 206, networkError: false });
   } catch (_) {
     return { ok: false, networkError: true };
   }
@@ -2031,7 +2076,7 @@ const toData = async (f, month) => {
     const info = await uploadBlobToServer(f, f.name, mime, month, fileId);
     return { id: info.id, name: f.name, type: mime, size: f.size, url: info.url, month: info.month || month };
   } catch (err) {
-    console.warn('Fallback para armazenamento local:', err);
+    console.warn('Fallback para armazenamento local:', err); _lastApiError = 'Envio de arquivo: ' + (err && err.message ? err.message : 'falhou');
   }
   await putFile(fileId, f);
   return { id: fileId, name: f.name, type: mime, size: f.size, month };
@@ -2145,7 +2190,7 @@ $('report-form').addEventListener('submit',async e=>{
       if (!savedOnServer) setServerStatus(false);
       closeModal('report-modal');
       $('report-photos').value='';$('report-files').value='';
-      showToast('Servidor offline: relatório e anexos salvos localmente. Conecte ao servidor para sincronizar.', 'warn');
+      showToast('Relatório salvo só neste navegador (arquivos/dados não chegaram ao servidor).'+apiReason()+' Será reenviado automaticamente.', 'warn');
     }
   }catch(err){
     console.error(err);
