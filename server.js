@@ -529,7 +529,7 @@ function serveStatic(req, res, filePath, downloadName = null) {
 
     const headers = {
       'Content-Type': contentType,
-      'Content-Length': stats.size,
+      'Accept-Ranges': 'bytes',
       'Access-Control-Allow-Origin': '*',
       'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=86400'
     };
@@ -541,6 +541,28 @@ function serveStatic(req, res, filePath, downloadName = null) {
       headers['Content-Disposition'] = 'inline';
     }
 
+    const rangeHeader = req.headers && req.headers.range;
+    if (rangeHeader && stats.size > 0 && req.method !== 'HEAD') {
+      const match = /^bytes=(\d*)-(\d*)$/i.exec(String(rangeHeader).trim());
+      if (match) {
+        const start = match[1] ? parseInt(match[1], 10) : 0;
+        const end = match[2] ? Math.min(parseInt(match[2], 10), stats.size - 1) : stats.size - 1;
+        if (!Number.isNaN(start) && !Number.isNaN(end) && start <= end && start < stats.size) {
+          headers['Content-Range'] = `bytes ${start}-${end}/${stats.size}`;
+          headers['Content-Length'] = (end - start) + 1;
+          res.writeHead(206, headers);
+          const stream = fs.createReadStream(safePath, { start, end });
+          stream.on('error', () => {
+            if (!res.writableEnded) res.end();
+          });
+          return stream.pipe(res);
+        }
+        res.writeHead(416, { 'Content-Range': `bytes */${stats.size}`, 'Access-Control-Allow-Origin': '*' });
+        return res.end();
+      }
+    }
+
+    headers['Content-Length'] = stats.size;
     res.writeHead(200, headers);
     if (req.method === 'HEAD') {
       return res.end();
@@ -983,14 +1005,24 @@ const server = http.createServer(async (req, res) => {
 
     const fileStream = fs.createWriteStream(destPath);
     let aborted = false;
+    let uploadEnded = false;
     const cleanupIncomplete = () => {
       try { fileStream.destroy(); } catch (_) {}
       try { if (fs.existsSync(destPath)) fs.unlinkSync(destPath); } catch (_) {}
     };
 
+    req.on('end', () => {
+      uploadEnded = true;
+    });
     req.on('aborted', () => {
       aborted = true;
       cleanupIncomplete();
+    });
+    req.on('close', () => {
+      if (!uploadEnded && !req.complete && !aborted && !res.headersSent) {
+        aborted = true;
+        cleanupIncomplete();
+      }
     });
     req.on('error', err => {
       aborted = true;
