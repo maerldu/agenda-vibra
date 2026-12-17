@@ -459,9 +459,19 @@ async function syncFromServer(force = false) {
     );
 
     if (force || _hasPendingLocalSync || hasLocalOnlyReportFiles || !_lastServerUpdated || data.lastUpdated !== _lastServerUpdated) {
-      _lastServerUpdated = data.lastUpdated;
-      const localTrips = load(KEY_TRIPS);
-      const localReports = load(KEY_REPORTS);
+      const mergeLocalSource = (stored, inMem, getKey, getTime) => {
+        const m = new Map();
+        (Array.isArray(stored) ? stored : []).forEach(x => { const k = getKey(x); if (k) m.set(k, x); });
+        (Array.isArray(inMem) ? inMem : []).forEach(x => {
+          const k = getKey(x);
+          if (!k) return;
+          const prev = m.get(k);
+          if (!prev || getTime(x) >= getTime(prev)) m.set(k, x);
+        });
+        return Array.from(m.values());
+      };
+      const localTrips = mergeLocalSource(load(KEY_TRIPS), trips, t => t && t.id, t => new Date(t?.updatedAt || t?.startDate || 0).getTime());
+      const localReports = mergeLocalSource(load(KEY_REPORTS), reports, r => r && (r.tripId || r.id), r => new Date(r?.updatedAt || 0).getTime());
       const localDeletedTrips = normalizeTombstoneList(load(KEY_DELETED_TRIPS));
       const localDeletedReports = normalizeTombstoneList(load(KEY_DELETED_REPORTS));
       const serverDeletedTrips = normalizeTombstoneList(data.deletedTrips);
@@ -470,8 +480,6 @@ async function syncFromServer(force = false) {
       // Mescla tombstones locais e do servidor para que exclusões nunca voltem em nenhum navegador
       const mergedDeletedTrips = normalizeTombstoneList([...serverDeletedTrips, ...localDeletedTrips]);
       const mergedDeletedReports = normalizeTombstoneList([...serverDeletedReports, ...localDeletedReports]);
-      save(KEY_DELETED_TRIPS, mergedDeletedTrips);
-      save(KEY_DELETED_REPORTS, mergedDeletedReports);
 
       const deletedTripMap = new Map(mergedDeletedTrips.map(d => [d.id, d.deletedAt]));
       const deletedReportMap = new Map(mergedDeletedReports.map(d => [d.id, d.deletedAt]));
@@ -506,13 +514,12 @@ async function syncFromServer(force = false) {
         }
       });
 
-      trips = Array.from(tripMap.values());
-      save(KEY_TRIPS, trips);
+      const nextTrips = Array.from(tripMap.values());
 
       // Mesclagem robusta de relatórios
       const serverReports = Array.isArray(data.reports) ? data.reports : [];
       const reportMap = new Map();
-      const validTripIds = new Set(trips.map(t => t.id));
+      const validTripIds = new Set(nextTrips.map(t => t.id));
 
       // 1. Inclui relatórios do servidor (apenas se a viagem existir e não tiver tombstone)
       serverReports.forEach(r => {
@@ -543,12 +550,12 @@ async function syncFromServer(force = false) {
         }
       });
 
-      reports = Array.from(reportMap.values());
+      const nextReports = Array.from(reportMap.values());
 
       // Garante upload de anexos/fotos pendentes no IndexedDB ou base64 antes de sincronizar relatórios
       let uploadedPendingFiles = false;
-      for (let idx = 0; idx < reports.length; idx++) {
-        const rep = reports[idx];
+      for (let idx = 0; idx < nextReports.length; idx++) {
+        const rep = nextReports[idx];
         const tripObj = tripMap.get(rep.tripId || rep.id);
         const repMonth = (tripObj && tripObj.startDate ? tripObj.startDate.slice(0, 7) : '') || rep.month || (new Date().toISOString().slice(0, 7));
         const changed = await syncReportFilesToServer(rep, repMonth);
@@ -560,8 +567,20 @@ async function syncFromServer(force = false) {
           }
         }
       }
+
+      // Se houve qualquer edição local enquanto aguardávamos rede/uploads, aborta sem sobrescrever nada
+      if (_localMutationVersion !== startMutationVersion) {
+        _syncQueued = true;
+        return;
+      }
+
+      _lastServerUpdated = data.lastUpdated;
+      save(KEY_DELETED_TRIPS, mergedDeletedTrips);
+      save(KEY_DELETED_REPORTS, mergedDeletedReports);
+      trips = nextTrips;
+      save(KEY_TRIPS, trips);
+      reports = nextReports;
       save(KEY_REPORTS, reports);
-      if (_localMutationVersion !== startMutationVersion) _syncQueued = true; // houve edição durante a sincronização: refaz em seguida
 
       // Verifica se há exclusões ou adições locais pendentes de envio ao servidor
       const serverDeletedTripMap = new Map(serverDeletedTrips.map(d => [d.id, d.deletedAt]));
@@ -819,19 +838,31 @@ const save=(k,v)=>{
   try{ localStorage.setItem(k,JSON.stringify(v)); return true; }
   catch(err){
     console.warn('localStorage cheio ao gravar',k,err);
+    const stripData = (onlyUploaded) => Array.isArray(v)?v.map(x=>{
+      if(!x||typeof x!=='object') return x;
+      const c={...x};
+      ['photos','attachments'].forEach(f=>{
+        if(Array.isArray(c[f])) c[f]=c[f].map(a=>{
+          if(!a||!a.data) return a;
+          const hasSrv=a.url&&String(a.url).startsWith('/uploads/');
+          if(hasSrv||(!onlyUploaded&&a.id)){const{data,...r}=a;return r;}
+          return a;
+        });
+      });
+      return c;
+    }):v;
     try{
-      // remove base64 legado de arquivos que já estão no servidor e tenta de novo
-      const slim=Array.isArray(v)?v.map(x=>{
-        if(!x||typeof x!=='object') return x;
-        const c={...x};
-        ['photos','attachments'].forEach(f=>{ if(Array.isArray(c[f])) c[f]=c[f].map(a=>(a&&a.data&&a.url&&String(a.url).startsWith('/uploads/'))?(({data,...r})=>r)(a):a); });
-        return c;
-      }):v;
-      localStorage.setItem(k,JSON.stringify(slim));
+      localStorage.setItem(k,JSON.stringify(stripData(true)));
       return true;
-    }catch(e2){
-      try{ showToast('Memória do navegador cheia: não foi possível guardar uma cópia local. Os dados seguem para o servidor.','error'); }catch(_){}
-      return false;
+    }catch(_){
+      try{
+        // Último recurso: remove base64 de itens com id no IndexedDB para nunca perder o relatório no localStorage
+        localStorage.setItem(k,JSON.stringify(stripData(false)));
+        return true;
+      }catch(e3){
+        try{ showToast('Memória do navegador cheia: não foi possível guardar uma cópia local. Os dados seguem para o servidor.','error'); }catch(_){}
+        return false;
+      }
     }
   }
 };
@@ -926,7 +957,7 @@ const DEST = {
 const MESES=['Janeiro','Fevereiro','Março','Abril','Maio','Junho','Julho','Agosto','Setembro','Outubro','Novembro','Dezembro'];
 const $=id=>document.getElementById(id);
 let trips=load(KEY_TRIPS), reports=load(KEY_REPORTS);
-let currentUser=null, viewYear, viewMonth, view='calendar', teamMap=null, mapMarkers=[], lastDay=null, mapDate=null, reportMonth=null, reportAllMonths=false;
+let currentUser=null, viewYear, viewMonth, view='calendar', teamMap=null, mapMarkers=[], lastDay=null, mapDate=null, reportMonth=null, reportAllMonths=true;
 
 const pad=n=>String(n).padStart(2,'0');
 const toISO=d=>d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate());
@@ -2480,9 +2511,9 @@ async function viewReport(id){
 
 function getReportMonth(r){
   const t=trips.find(x=>x.id===(r.tripId||r.id));
-  if(t&&t.startDate) return t.startDate.slice(0,7);
-  if(r.month) return r.month;
-  if(r.updatedAt) return r.updatedAt.slice(0,7);
+  if(t&&t.startDate&&/^\d{4}-\d{2}/.test(t.startDate)) return t.startDate.slice(0,7);
+  if(r.month&&/^\d{4}-\d{2}$/.test(r.month)) return r.month;
+  if(r.updatedAt&&/^\d{4}-\d{2}/.test(r.updatedAt)) return r.updatedAt.slice(0,7);
   return todayISO().slice(0,7);
 }
 
@@ -2577,8 +2608,10 @@ function renderReports(){
   if(!container) return;
 
   const sortedReports=[...reports].sort((a,b)=>{
-    const da=(trips.find(t=>t.id===a.tripId)?.startDate||a.updatedAt||'');
-    const db=(trips.find(t=>t.id===b.tripId)?.startDate||b.updatedAt||'');
+    const ka = a.tripId || a.id;
+    const kb = b.tripId || b.id;
+    const da=(trips.find(t=>t.id===ka)?.startDate||a.updatedAt||'');
+    const db=(trips.find(t=>t.id===kb)?.startDate||b.updatedAt||'');
     return db.localeCompare(da);
   });
 
@@ -2629,10 +2662,10 @@ function renderReports(){
       container.innerHTML=`<div class='border border-slate-200 rounded-2xl p-10 text-center bg-white'>
         <div class='w-12 h-12 mx-auto mb-3 rounded-full bg-slate-100 flex items-center justify-center text-slate-400 text-xl'>📅</div>
         <p class='text-sm font-bold text-slate-700'>Nenhum relatório em ${label}</p>
-        <p class='text-xs text-slate-400 mt-1 mb-4'>Não foram encontrados relatórios arquivados para este mês.</p>
+        <p class='text-xs text-slate-400 mt-1 mb-4'>Há ${sortedReports.length} relatório${sortedReports.length>1?'s':''} cadastrado${sortedReports.length>1?'s':''} em outros meses.</p>
         <div class='flex justify-center gap-2'>
-          <button onclick='toggleReportAllMonths()' class='btn btn-o text-xs'>Ver todos os meses</button>
-          <button onclick='setReportMonthToday()' class='btn btn-g text-xs'>Ir para o mês atual</button>
+          <button onclick='toggleReportAllMonths()' class='btn btn-g text-xs'>Ver todos os meses (${sortedReports.length})</button>
+          <button onclick='setReportMonthToday()' class='btn btn-o text-xs'>Ir para o mês atual</button>
         </div>
       </div>`;
       return;
