@@ -20,20 +20,40 @@ body,select,input,option,div,span,h1,h2,h3,h4,p,button,textarea{font-family:'72 
 @media(max-width:768px){#team-map{height:460px}}
 #team-map.map-expanded{height:85vh;min-height:720px}
 
-/* ===== PINS COM FOTO NO MAPA (CORRIGIDO E SEM DUPLICAÇÃO) ===== */
-.pin-mapa{position:relative;width:46px;height:62px;filter:drop-shadow(0 2px 3px rgba(0,0,0,.35))}
+/* ===== PINS COM FOTO NO MAPA (INDIVIDUAL E AGRUPADO SEM SOBREPOSIÇÃO) ===== */
+.pin-mapa{position:relative;width:46px;height:62px;filter:drop-shadow(0 2px 4px rgba(0,0,0,.32))}
 .pin-corpo{
   position:absolute;left:2px;top:0;width:42px;height:42px;
-  border:2px solid #fff;border-radius:50%;box-sizing:border-box;color:#fff;
+  border:3px solid #fff;border-radius:50%;box-sizing:border-box;color:#fff;
   display:flex;align-items:center;justify-content:center;
   font-size:14px;font-weight:800;overflow:hidden;
 }
 .pin-corpo img{width:100%;height:100%;object-fit:cover;border-radius:50%;display:block}
 .pin-ponta{position:absolute;left:15px;top:37px;width:0;height:0;border-left:8px solid transparent;border-right:8px solid transparent;border-top:17px solid}
 .pin-count{
-  position:absolute;right:-4px;top:-4px;background:#111827;color:#fff;
-  font-size:10px;font-weight:800;border-radius:50%;width:18px;height:18px;
+  position:absolute;right:-6px;top:-6px;background:#111827;color:#fff;
+  font-size:10px;font-weight:800;border-radius:9999px;min-width:18px;height:18px;padding:0 4px;
   display:flex;align-items:center;justify-content:center;border:1.5px solid #fff;z-index:2;
+}
+.pin-grupo{
+  position:relative;display:inline-flex;flex-direction:column;align-items:center;
+  filter:drop-shadow(0 3px 6px rgba(0,0,0,.28));
+}
+.pin-grupo-corpo{
+  background:#fff;border:1.5px solid #cbd5e1;border-radius:9999px;
+  padding:4px;display:flex;flex-wrap:wrap;justify-content:center;align-items:center;gap:4px;
+  box-sizing:border-box;
+}
+.pin-grupo-corpo.multi-row{border-radius:14px}
+.pin-grupo-avatar{
+  width:34px;height:34px;border-radius:50%;overflow:hidden;box-sizing:border-box;
+  display:flex;align-items:center;justify-content:center;color:#fff;
+  font-size:11px;font-weight:800;flex-shrink:0;
+}
+.pin-grupo-avatar img{width:100%;height:100%;object-fit:cover;border-radius:50%;display:block}
+.pin-grupo-ponta{
+  width:0;height:0;margin-top:-1px;
+  border-left:8px solid transparent;border-right:8px solid transparent;border-top:11px solid #fff;
 }
 
 .inp{width:100%;padding:.625rem;background:#f8fafc;border:1px solid #cbd5e1;border-radius:.5rem;font-size:.875rem;color:#1e293b}
@@ -1619,38 +1639,105 @@ function renderMapMarkers(){
 
   Object.values(by).forEach(group=>{
     const v = group.trips;
-    const pessoas = [...new Set(v.map(x=>normalizeName(x.owner)))];
-    const firstPerson = pessoas[0];
-    const cor = colorFor(firstPerson);
-
-    const iconBodyHtml = pessoas.length === 1
-      ? avatarImg(firstPerson)
-      : `<span>${pessoas.length}</span>`;
-
-    const pinHtml = `
-      <div class='pin-mapa'>
-        <div class='pin-corpo' style='background:${cor}'>${iconBodyHtml}</div>
-        <div class='pin-ponta' style='border-top-color:${cor}'></div>
-        ${pessoas.length > 1 ? `<div class='pin-count' style='background:${cor}'>${pessoas.length}</div>` : ''}
-      </div>
-    `;
-
-    const icon = L.divIcon({
-      className: '',
-      iconSize: [46, 62],
-      iconAnchor: [23, 60],
-      html: pinHtml
-    });
-
-    const tip = `<strong>${esc(group.title)}</strong><br>` + v.map(x=>{
-      const isSingleDay = (x.startDate===(x.endDate||x.startDate));
-      const retorno = isSingleDay ? 'retorna hoje' : 'até ' + fmt(x.endDate);
+    // Garante um item único por pessoa no destino (incluindo acompanhantes), mantendo ordem por nome
+    const seenPessoas = new Map();
+    v.forEach(x => {
       const pName = normalizeName(x.owner);
+      if (pName && !seenPessoas.has(pName)) seenPessoas.set(pName, x);
+    });
+    const entries = [...seenPessoas.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+    const pessoas = entries.map(([name]) => name);
+
+    let icon;
+    let tipOffsetY = -44;
+    let popupOffsetY = -48;
+
+    if (pessoas.length === 1) {
+      const firstPerson = pessoas[0];
+      const cor = colorFor(firstPerson);
+      const pinHtml = `
+        <div class='pin-mapa'>
+          <div class='pin-corpo' style='background:${cor};border-color:${cor}'>${avatarImg(firstPerson)}</div>
+          <div class='pin-ponta' style='border-top-color:${cor}'></div>
+        </div>
+      `;
+      icon = L.divIcon({
+        className: '',
+        iconSize: [46, 62],
+        iconAnchor: [23, 60],
+        html: pinHtml
+      });
+      tipOffsetY = -44;
+      popupOffsetY = -52;
+    } else {
+      const maxPerRow = 5;
+      const cols = Math.min(pessoas.length, maxPerRow);
+      const rows = Math.ceil(pessoas.length / maxPerRow);
+      const avatarSize = 34;
+      const gap = 4;
+      const pad = 4;
+      const border = 4;
+      const capsuleW = cols * avatarSize + (cols - 1) * gap + pad * 2 + border * 2;
+      const capsuleH = rows * avatarSize + (rows - 1) * gap + pad * 2 + border * 2;
+      const totalH = capsuleH + 10;
+
+      const avatarsHtml = pessoas.map(pName => {
+        const pCor = colorFor(pName);
+        return `<div class='pin-grupo-avatar' title='${esc(pName)}' style='background:${pCor};border:2.5px solid ${pCor}'>${avatarImg(pName)}</div>`;
+      }).join('');
+
+      const pinHtml = `
+        <div class='pin-grupo' style='width:${capsuleW}px'>
+          <div class='pin-count'>${pessoas.length}</div>
+          <div class='pin-grupo-corpo ${rows > 1 ? 'multi-row' : ''}' style='width:${capsuleW}px'>
+            ${avatarsHtml}
+          </div>
+          <div class='pin-grupo-ponta'></div>
+        </div>
+      `;
+
+      icon = L.divIcon({
+        className: '',
+        iconSize: [capsuleW, totalH],
+        iconAnchor: [Math.round(capsuleW / 2), totalH],
+        html: pinHtml
+      });
+      tipOffsetY = -totalH;
+      popupOffsetY = -totalH + 2;
+    }
+
+    const tip = `<strong>${esc(group.title)}</strong> (${pessoas.length})<br>` + entries.map(([pName, x]) => {
+      const isSingleDay = (x.startDate === (x.endDate || x.startDate));
+      const retorno = isSingleDay ? 'retorna hoje' : 'até ' + fmt(x.endDate);
       return `<span style='color:${colorFor(pName)}'>&#9679;</span> <strong>${esc(pName)}</strong> — ${retorno}`;
     }).join('<br>');
 
+    const popupHtml = `
+      <div style='min-width:210px;max-width:260px'>
+        <div style='font-size:12px;font-weight:800;color:#1e293b;margin-bottom:6px;padding-bottom:4px;border-bottom:1px solid #e2e8f0'>
+          ${esc(group.title)}
+          <span style='font-size:10px;font-weight:700;color:#007A33;margin-left:4px'>(${pessoas.length} ${pessoas.length === 1 ? 'viajante' : 'viajantes'})</span>
+        </div>
+        <div style='display:flex;flex-direction:column;gap:5px;max-height:220px;overflow-y:auto'>
+          ${entries.map(([pName, x]) => {
+            const pCor = colorFor(pName);
+            const isSingleDay = (x.startDate === (x.endDate || x.startDate));
+            const retorno = isSingleDay ? 'retorna hoje' : 'até ' + fmt(x.endDate);
+            return `<button type='button' onclick="openTripDetails('${x.id}')" style='display:flex;align-items:center;gap:8px;width:100%;text-align:left;background:#f8fafc;border:1px solid #e2e8f0;border-left:4px solid ${pCor};border-radius:8px;padding:5px 8px;cursor:pointer'>
+              <span style='width:26px;height:26px;border-radius:50%;overflow:hidden;flex-shrink:0;background:${pCor};border:2px solid ${pCor};display:flex;align-items:center;justify-content:center;color:#fff;font-size:9px;font-weight:800'>${avatarImg(pName)}</span>
+              <span style='min-width:0;flex:1'>
+                <span style='display:block;font-size:11px;font-weight:800;color:#1e293b;white-space:nowrap;overflow:hidden;text-overflow:ellipsis'>${esc(pName)}</span>
+                <span style='display:block;font-size:10px;font-weight:600;color:#64748b'>${retorno}</span>
+              </span>
+            </button>`;
+          }).join('')}
+        </div>
+      </div>
+    `;
+
     const m = L.marker(group.coords, { icon }).addTo(teamMap);
-    m.bindTooltip(tip, { direction: 'top', offset: [0, -38] });
+    m.bindTooltip(tip, { direction: 'top', offset: [0, tipOffsetY] });
+    m.bindPopup(popupHtml, { offset: [0, popupOffsetY], maxWidth: 290 });
     mapMarkers.push(m);
   });
 }
