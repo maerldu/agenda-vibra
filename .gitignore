@@ -1,6 +1,8 @@
 # Dependências e IDE
 node_modules/
 .vscode/
+dist/
+.netlify/
 
 # Arquivos temporários e atalhos locais
 *.lnk
