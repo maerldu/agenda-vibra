@@ -1137,31 +1137,130 @@ function hexToRgba(hex, alpha){
 
 let _selectedTravelers = [];
 
+function makeCompanionTripId(groupId, companionName){
+  const slug = normalizeName(companionName)
+    .toLowerCase()
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_|_$/g, '');
+  return `${groupId}__with_${slug}`;
+}
+
+function firstName(name){
+  const norm = normalizeName(name);
+  return norm ? norm.split(/\s+/)[0] : '';
+}
+
+function getTripGroupId(trip){
+  if(!trip) return '';
+  return trip.groupId || trip.parentTripId || trip.id || '';
+}
+
+function isCompanionTrip(trip){
+  return !!(trip && (trip.parentTripId || trip._virtualCompanion));
+}
+
+function getGroupMainTrip(trip){
+  if(!trip) return null;
+  const gid = getTripGroupId(trip);
+  if(!gid) return trip;
+  return trips.find(x => x.id === gid) || trip;
+}
+
+function getGroupLinkedTrips(trip){
+  if(!trip) return [];
+  const gid = getTripGroupId(trip);
+  if(!gid) return [trip];
+  return trips.filter(x => getTripGroupId(x) === gid);
+}
+
 function getTripTravelers(trip){
-  if(!trip || !Array.isArray(trip.travelers)) return [];
-  const ownerNorm = normalizeName(trip.owner);
+  if(!trip) return [];
+  const main = getGroupMainTrip(trip) || trip;
+  const mainOwnerNorm = normalizeName(main.owner);
   const seen = new Set();
   const list = [];
-  trip.travelers.forEach(name => {
-    const norm = normalizeName(name);
-    if(!norm || norm === ownerNorm || seen.has(norm)) return;
+  const addName = raw => {
+    const norm = normalizeName(raw);
+    if(!norm || norm === mainOwnerNorm || seen.has(norm)) return;
     if(!TEAM.some(u => u.name === norm)) return;
     seen.add(norm);
     list.push(norm);
+  };
+  if(Array.isArray(main.travelers)) main.travelers.forEach(addName);
+  if(Array.isArray(trip.travelers)) trip.travelers.forEach(addName);
+  // Também inclui acompanhantes vindos de registros já vinculados ao mesmo grupo
+  getGroupLinkedTrips(main).forEach(lt => {
+    if(lt.id !== main.id) addName(lt.owner);
   });
   return list;
 }
 
 function getTripParticipants(trip){
   if(!trip) return [];
-  const ownerNorm = normalizeName(trip.owner);
-  return ownerNorm ? [ownerNorm, ...getTripTravelers(trip)] : getTripTravelers(trip);
+  const main = getGroupMainTrip(trip) || trip;
+  const ownerNorm = normalizeName(main.owner);
+  const comps = getTripTravelers(main);
+  return ownerNorm ? [ownerNorm, ...comps] : comps;
+}
+
+function isGroupTrip(trip){
+  return getTripParticipants(trip).length > 1;
+}
+
+function getEffectiveTrips(){
+  const existingIds = new Set(trips.map(t => t.id));
+  const deletedMap = new Map(normalizeTombstoneList(load(KEY_DELETED_TRIPS)).map(d => [d.id, d.deletedAt]));
+  const result = [...trips];
+  // Compatibilidade com viagens antigas que tinham apenas o campo travelers no registro principal
+  trips.forEach(t => {
+    if(!t || t.parentTripId || !Array.isArray(t.travelers) || !t.travelers.length) return;
+    const ownerNorm = normalizeName(t.owner);
+    const gid = t.groupId || t.id;
+    t.travelers.forEach(rawName => {
+      const compName = normalizeName(rawName);
+      if(!compName || compName === ownerNorm || !TEAM.some(u => u.name === compName)) return;
+      const compId = makeCompanionTripId(gid, compName);
+      if(existingIds.has(compId)) return;
+      if(isDeletedByTombstone(compId, t.updatedAt, deletedMap)) return;
+      existingIds.add(compId);
+      result.push({
+        ...t,
+        id: compId,
+        groupId: gid,
+        parentTripId: gid,
+        owner: compName,
+        ownerEmail: emailPorNome(compName),
+        _virtualCompanion: true
+      });
+    });
+  });
+  return result;
+}
+
+function getEffectiveTripById(id){
+  return trips.find(x => x.id === id) || getEffectiveTrips().find(x => x.id === id) || null;
+}
+
+function nextMutationIso(resurrectIds = []){
+  let ts = Date.now();
+  const idSet = new Set(resurrectIds.filter(Boolean));
+  if(idSet.size > 0){
+    normalizeTombstoneList(load(KEY_DELETED_TRIPS)).forEach(d => {
+      if(idSet.has(d.id)){
+        const dt = new Date(d.deletedAt).getTime();
+        if(!Number.isNaN(dt) && dt >= ts) ts = dt + 1000;
+      }
+    });
+  }
+  return new Date(ts).toISOString();
 }
 
 function renderParticipantsChips(trip, includeOwner = false){
-  const names = includeOwner ? getTripParticipants(trip) : getTripTravelers(trip);
+  const main = getGroupMainTrip(trip) || trip;
+  const names = includeOwner ? getTripParticipants(main) : getTripTravelers(main);
   if(!names.length) return '';
-  const ownerNorm = normalizeName(trip?.owner);
+  const ownerNorm = normalizeName(main?.owner);
   return names.map(name => {
     const c = colorFor(name);
     const isOwner = includeOwner && name === ownerNorm;
@@ -1334,9 +1433,10 @@ function renderCalendar(){
   for(let i=0;i<total;i++){
     const date=new Date(viewYear,viewMonth,i-start+1);
     const iso=toISO(date),cur=date.getMonth()===viewMonth;
-    const dayTrips=trips.filter(t=>inRange(t,iso));
+    const dayTrips=getEffectiveTrips().filter(t=>inRange(t,iso));
+    const maxVisible=dayTrips.length>4?3:4;
     const cell=document.createElement('div');
-    if(dayTrips.length>2){
+    if(dayTrips.length>maxVisible){
       cell.onclick=()=>openDayTripsModal(iso);
       cell.title=`Clique para ver e editar as ${dayTrips.length} viagens deste dia`;
     }else{
@@ -1349,22 +1449,29 @@ function renderCalendar(){
     num.textContent=date.getDate();cell.appendChild(num);
 
     const wrap=document.createElement('div');wrap.className='flex flex-col gap-1 overflow-hidden';
-    dayTrips.slice(0,2).forEach(t=>{
+    dayTrips.slice(0,maxVisible).forEach(t=>{
       const chip=document.createElement('div');
-      const travelers=getTripTravelers(t);
+      const inGroup=isGroupTrip(t);
+      const gid=getTripGroupId(t);
       const allNames=getTripParticipants(t);
+      const hasRep=reports.some(r=>r.tripId===t.id||r.id===t.id||r.tripId===gid||r.id===gid);
       chip.className='text-[9px] md:text-[10px] font-bold text-white rounded px-1.5 py-0.5 truncate flex items-center justify-between gap-1 shadow-xs hover:opacity-90 transition-opacity cursor-pointer';
       chip.style.background=colorFor(t.owner);
-      chip.title=`${allNames.join(', ')} - ${t.title} (clique para ver detalhes/editar)`;
-      chip.innerHTML=`<span class='truncate'>${iso===t.startDate&&t.startTime?t.startTime+' ':''}${esc(t.title)}</span><span class='flex items-center gap-0.5 shrink-0'>${travelers.length?`<span class='bg-white/25 text-white rounded px-1 text-[8px] font-extrabold' title='Viajantes: ${esc(allNames.join(', '))}'>+${travelers.length}</span>`:''}${reports.some(r=>r.tripId===t.id||r.id===t.id)?'<span class="text-[8px]" title="Relatório preenchido">📄</span>':''}</span>`;
+      chip.title=inGroup
+        ? `${normalizeName(t.owner)} (grupo: ${allNames.join(', ')}) - ${t.title}`
+        : `${normalizeName(t.owner)} - ${t.title} (clique para ver detalhes/editar)`;
+      const label=inGroup
+        ? `${esc(firstName(t.owner))} · ${esc(t.title)}`
+        : `${iso===t.startDate&&t.startTime?t.startTime+' ':''}${esc(t.title)}`;
+      chip.innerHTML=`<span class='truncate'>${label}</span><span class='flex items-center gap-0.5 shrink-0'>${inGroup?`<span class='text-[8px] opacity-90' title='Viagem em grupo'>👥</span>`:''}${hasRep?'<span class="text-[8px]" title="Relatório preenchido">📄</span>':''}</span>`;
       chip.onclick=e=>{e.stopPropagation();openTripDetails(t.id)};
       wrap.appendChild(chip);
     });
-    if(dayTrips.length>2){
+    if(dayTrips.length>maxVisible){
       const m=document.createElement('button');
       m.type='button';
       m.className='text-[9px] md:text-[10px] font-bold text-slate-700 bg-slate-100 hover:bg-[#007A33]/15 hover:text-[#007A33] border border-slate-200 hover:border-[#007A33]/40 rounded px-1.5 py-0.5 text-left transition-colors flex items-center justify-between cursor-pointer w-full mt-0.5 shadow-xs';
-      m.innerHTML=`<span>+${dayTrips.length-2} mais</span><span class='text-[8px] font-semibold text-slate-500'>Ver todas (${dayTrips.length}) &rarr;</span>`;
+      m.innerHTML=`<span>+${dayTrips.length-maxVisible} mais</span><span class='text-[8px] font-semibold text-slate-500'>Ver todas (${dayTrips.length}) &rarr;</span>`;
       m.title=`Ver e editar todas as ${dayTrips.length} viagens deste dia`;
       m.onclick=e=>{e.stopPropagation();openDayTripsModal(iso)};
       wrap.appendChild(m);
@@ -1477,23 +1584,22 @@ function renderMapMarkers(){
   const labelEl = $('today-label');
   if (labelEl) labelEl.textContent=isToday ? '— hoje, '+fmt(today) : '— em '+fmt(mapDate);
 
-  const hoje=trips.filter(t=>getCoords(t.title)&&inRange(t,mapDate));
+  const hoje=getEffectiveTrips().filter(t=>getCoords(t.title)&&inRange(t,mapDate));
 
   const listEl = $('today-list');
   if (listEl) {
     listEl.innerHTML=hoje.length
-      ?[...hoje].sort((a,b)=>a.owner.localeCompare(b.owner)).map(t=>{
+      ?[...hoje].sort((a,b)=>normalizeName(a.owner).localeCompare(normalizeName(b.owner))).map(t=>{
         const isSingleDay=(t.startDate===(t.endDate||t.startDate));
         const voltaText=isSingleDay?'viagem de 1 dia':'volta '+fmt(t.endDate);
-        const travelers=getTripTravelers(t);
-        const extraNames=travelers.length?` + ${travelers.length}`:'';
+        const others=isGroupTrip(t)?getTripParticipants(t).filter(n=>n!==normalizeName(t.owner)):[];
         return `<div onclick="openTripDetails('${t.id}')" title="Clique para ver detalhes/editar" class='flex items-center gap-2.5 border border-slate-200 rounded-lg px-3 py-2 bg-white hover:border-[#007A33]/40 cursor-pointer transition-colors shadow-xs'>
           <div class='w-7 h-7 rounded-full overflow-hidden flex items-center justify-center text-white font-extrabold text-[10px] shrink-0' style='background:${colorFor(t.owner)}'>${avatarImg(t.owner)}</div>
           <div class='min-w-0 flex-1'>
-            <p class='text-[12px] font-extrabold text-slate-800 truncate'>${esc(normalizeName(t.owner))}${extraNames?`<span class='text-[10px] font-bold text-slate-500'>${extraNames}</span>`:''}</p>
+            <p class='text-[12px] font-extrabold text-slate-800 truncate'>${esc(normalizeName(t.owner))}${others.length?` <span class='text-[9px] font-bold text-[#007A33] bg-[#007A33]/10 rounded px-1 py-0.5 align-middle'>Grupo</span>`:''}</p>
             <p class='text-[11px] text-slate-500 truncate'>${esc(t.title)} · <span class='text-slate-600 font-semibold'>${voltaText}</span></p>
           </div>
-          ${travelers.length?renderAvatarStack(travelers,'w-5 h-5'):''}
+          ${others.length?renderAvatarStack(others,'w-5 h-5'):''}
         </div>`;
       }).join('')
       :`<p class='sm:col-span-2 md:col-span-3 text-xs text-slate-400 italic'>Nenhum analista em viagem ${isToday?'hoje':'nesta data'}.</p>`;
@@ -1515,7 +1621,7 @@ function renderMapMarkers(){
 
   Object.values(by).forEach(group=>{
     const v = group.trips;
-    const pessoas = [...new Set(v.flatMap(x=>getTripParticipants(x)))];
+    const pessoas = [...new Set(v.map(x=>normalizeName(x.owner)))];
     const firstPerson = pessoas[0];
     const cor = colorFor(firstPerson);
 
@@ -1538,10 +1644,11 @@ function renderMapMarkers(){
       html: pinHtml
     });
 
-    const tip = `<strong>${esc(group.title)}</strong><br>` + v.flatMap(x=>{
+    const tip = `<strong>${esc(group.title)}</strong><br>` + v.map(x=>{
       const isSingleDay = (x.startDate===(x.endDate||x.startDate));
       const retorno = isSingleDay ? 'retorna hoje' : 'até ' + fmt(x.endDate);
-      return getTripParticipants(x).map(pName => `<span style='color:${colorFor(pName)}'>&#9679;</span> <strong>${esc(pName)}</strong> — ${retorno}`);
+      const pName = normalizeName(x.owner);
+      return `<span style='color:${colorFor(pName)}'>&#9679;</span> <strong>${esc(pName)}</strong> — ${retorno}`;
     }).join('<br>');
 
     const m = L.marker(group.coords, { icon }).addTo(teamMap);
@@ -1600,21 +1707,22 @@ document.addEventListener('click',e=>{
 });
 
 function openTripModal(trip=null,iso=null){
+  const targetTrip = trip ? (getGroupMainTrip(trip) || trip) : null;
   $('trip-form').reset();
   $('trip-error').classList.add('hidden');
   $('airport-dropdown').classList.add('hidden');
-  $('trip-id').value=trip?trip.id:'';
-  $('trip-modal-title').textContent=trip?'Editar viagem':'Nova viagem';
-  $('trip-owner').value=trip?trip.owner:currentUser;
+  $('trip-id').value=targetTrip?targetTrip.id:'';
+  $('trip-modal-title').textContent=targetTrip?(isGroupTrip(targetTrip)?'Editar viagem em grupo':'Editar viagem'):'Nova viagem';
+  $('trip-owner').value=targetTrip?normalizeName(targetTrip.owner):currentUser;
 
-  if(trip){
-    $('destination-input').value=$('event-title').value=trip.title;
-    $('start-date').value=trip.startDate;
-    $('end-date').value=trip.endDate||trip.startDate;
-    $('start-time').value=trip.startTime||'';
-    $('end-time').value=trip.endTime||'';
-    $('trip-description').value=trip.description||'';
-    _selectedTravelers=getTripTravelers(trip);
+  if(targetTrip){
+    $('destination-input').value=$('event-title').value=targetTrip.title;
+    $('start-date').value=targetTrip.startDate;
+    $('end-date').value=targetTrip.endDate||targetTrip.startDate;
+    $('start-time').value=targetTrip.startTime||'';
+    $('end-time').value=targetTrip.endTime||'';
+    $('trip-description').value=targetTrip.description||'';
+    _selectedTravelers=getTripTravelers(targetTrip);
   } else {
     $('event-title').value='';
     $('start-date').value=$('end-date').value=iso||todayISO();
@@ -1633,7 +1741,9 @@ $('trip-form').addEventListener('submit',async e=>{
   if(!currentUser) return;
   const title=($('event-title').value||$('destination-input').value).trim();
   const s=$('start-date').value, en=$('end-date').value;
-  const editId=$('trip-id').value, old=editId?trips.find(t=>t.id===editId):null;
+  const editId=$('trip-id').value;
+  const rawOld=editId?getEffectiveTripById(editId):null;
+  const old=rawOld?(getGroupMainTrip(rawOld)||rawOld):null;
 
   if(old&&!canEdit(old)) return showErr('trip-error','Você só pode editar as suas próprias viagens.');
   if(!title||!getCoords(title)) return showErr('trip-error','Selecione um destino válido na lista.');
@@ -1643,43 +1753,100 @@ $('trip-form').addEventListener('submit',async e=>{
   const selectedOwner = $('trip-owner').value || currentUser;
   const ownerNorm = normalizeName(selectedOwner);
   const travelers = [...new Set(_selectedTravelers.map(normalizeName).filter(n => n && n !== ownerNorm && TEAM.some(u => u.name === n)))];
-  const data={
-    title,
-    startDate:s,
-    endDate:en,
-    startTime:$('start-time').value,
-    endTime:$('end-time').value,
-    owner:selectedOwner,
-    ownerEmail:emailPorNome(selectedOwner),
-    travelers,
-    description:$('trip-description').value.trim(),
-    createdBy:old?.createdBy||currentUser,
-    updatedAt:new Date().toISOString()
-  };
 
   const submitBtn=$('trip-form').querySelector('button[type="submit"]');
   if(submitBtn){ submitBtn.disabled=true; submitBtn.textContent='Salvando...'; }
 
   try{
     _localMutationVersion++;
-    const id=editId||uid('trip');
-    const newTrip={id,...data};
-    const next=[...trips.filter(t=>t.id!==id),newTrip];
-    clearLocalTombstone(KEY_DELETED_TRIPS,id);
-    save(KEY_TRIPS,next);
-    trips=next;
+    const groupId = old ? getTripGroupId(old) : uid('trip');
+    const oldLinked = old ? getGroupLinkedTrips(old) : [];
+    const companionTripsDraft = travelers.map(compName => ({
+      id: makeCompanionTripId(groupId, compName),
+      compName
+    }));
+    const activeIds = [groupId, ...companionTripsDraft.map(c => c.id)];
+    const activeIdSet = new Set(activeIds);
+    const nowIso = nextMutationIso(activeIds);
+
+    const sharedFields = {
+      title,
+      startDate:s,
+      endDate:en,
+      startTime:$('start-time').value,
+      endTime:$('end-time').value,
+      travelers,
+      description:$('trip-description').value.trim(),
+      createdBy:old?.createdBy||currentUser,
+      updatedAt:nowIso
+    };
+
+    const mainTrip = {
+      id: groupId,
+      groupId,
+      parentTripId: null,
+      owner: ownerNorm,
+      ownerEmail: emailPorNome(ownerNorm),
+      ...sharedFields
+    };
+
+    const companionTrips = companionTripsDraft.map(({ id: compId, compName }) => ({
+      id: compId,
+      groupId,
+      parentTripId: groupId,
+      owner: compName,
+      ownerEmail: emailPorNome(compName),
+      ...sharedFields
+    }));
+
+    const groupRecords = [mainTrip, ...companionTrips];
+    const removedIds = oldLinked.map(x => x.id).filter(rid => !activeIdSet.has(rid));
+    const removedIdSet = new Set(removedIds);
+
+    activeIds.forEach(aid => clearLocalTombstone(KEY_DELETED_TRIPS, aid));
+    const newTripTombstones = removedIds.map(rid => ({ id: rid, deletedAt: nowIso }));
+    const newReportTombstones = removedIds.map(rid => ({ id: rid, deletedAt: nowIso }));
+    removedIds.forEach(rid => {
+      recordLocalTombstone(KEY_DELETED_TRIPS, rid, nowIso);
+      recordLocalTombstone(KEY_DELETED_REPORTS, rid, nowIso);
+      reports.filter(r => (r.tripId === rid || r.id === rid)).forEach(r => {
+        [...(r.photos || []), ...(r.attachments || [])].forEach(f => { if (f.id) delFile(f.id); });
+      });
+    });
+
+    const nextTrips = [...trips.filter(t => !activeIdSet.has(t.id) && !removedIdSet.has(t.id)), ...groupRecords];
+    const nextReports = removedIds.length
+      ? reports.filter(r => !removedIdSet.has(r.tripId) && !removedIdSet.has(r.id))
+      : reports;
+
+    save(KEY_TRIPS, nextTrips);
+    trips = nextTrips;
+    if (removedIds.length) {
+      save(KEY_REPORTS, nextReports);
+      reports = nextReports;
+    }
     refresh();
 
-    // Salvar viagem no servidor imediatamente com confirmação
-    let saved=await saveSingleTripToServer(newTrip);
-    if(!saved||!saved.success){
-      saved=await syncTripsToServer(next);
+    // Envio atômico de todo o grupo (criação, atualização e remoção de acompanhantes)
+    let saved = await syncAllToServer(groupRecords, [], newTripTombstones, newReportTombstones);
+    if (saved && saved.success && saved.db && saved.db.lastUpdated) {
+      _lastServerUpdated = saved.db.lastUpdated;
     }
-    if(saved&&saved.success){
+    if (!saved || !saved.success) {
+      saved = await syncTripsToServer(groupRecords);
+      if (saved && saved.success && removedIds.length) {
+        await Promise.all(removedIds.map(deleteTripOnServer));
+      }
+    }
+
+    if (saved && saved.success) {
       setPendingLocalSync(false);
       closeModal('trip-modal');
-      showToast('Viagem salva com sucesso!');
-    }else{
+      const totalP = groupRecords.length;
+      showToast(totalP > 1
+        ? `Viagem salva para ${totalP} participantes!`
+        : 'Viagem salva com sucesso!');
+    } else {
       setPendingLocalSync(true);
       setServerStatus(false);
       closeModal('trip-modal');
@@ -1694,27 +1861,40 @@ $('trip-form').addEventListener('submit',async e=>{
 });
 
 function openTripDetails(id){
-  const t=trips.find(x=>x.id===id);
+  const t=getEffectiveTripById(id);
   if(!t) return;
-  const r=reports.find(x=>(x.tripId===id||x.id===id));
+  const main=getGroupMainTrip(t)||t;
+  const gid=getTripGroupId(t);
+  const r=reports.find(x=>(x.tripId===id||x.id===id)) || reports.find(x=>(x.tripId===gid||x.id===gid));
+  const reportTripId=r ? (r.tripId || r.id) : main.id;
   const c=colorFor(t.owner);
+  const inGroup=isGroupTrip(t);
+  const isComp=isCompanionTrip(t);
 
-  const sameDayTrips = t.startDate ? trips.filter(x => inRange(x, t.startDate)) : [];
+  const sameDayTrips = t.startDate ? getEffectiveTrips().filter(x => inRange(x, t.startDate)) : [];
 
-  $('details-title').textContent='Detalhes da viagem';
+  $('details-title').textContent=inGroup?'Detalhes da viagem em grupo':'Detalhes da viagem';
   $('details-content').innerHTML=`
     <div class='flex items-center gap-3 mb-5'>
-      <div class='w-12 h-12 rounded-full overflow-hidden flex items-center justify-center text-white font-extrabold shadow-sm' style='background:${c}'>${avatarImg(t.owner)}</div>
-      <div>
-        <p class='text-lg font-extrabold text-slate-800'>${esc(t.title)}</p>
-        <p class='text-[10px] font-bold uppercase tracking-widest' style='color:${c}'>${esc(normalizeName(t.owner))}</p>
+      <div class='w-12 h-12 rounded-full overflow-hidden flex items-center justify-center text-white font-extrabold shadow-sm shrink-0' style='background:${c}'>${avatarImg(t.owner)}</div>
+      <div class='min-w-0 flex-1'>
+        <div class='flex items-center gap-2 flex-wrap'>
+          <p class='text-lg font-extrabold text-slate-800'>${esc(t.title)}</p>
+          ${inGroup?`<span class='text-[10px] font-bold uppercase tracking-wider text-[#007A33] bg-[#007A33]/10 border border-[#007A33]/20 rounded-full px-2 py-0.5'>Grupo • ${getTripParticipants(t).length} pessoas</span>`:''}
+        </div>
+        <p class='text-[10px] font-bold uppercase tracking-widest' style='color:${c}'>${esc(normalizeName(t.owner))}${isComp?` • acompanhante`:''}</p>
       </div>
     </div>
+    ${isComp?`
+      <div class='mb-4 p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-[11px] text-slate-600 font-semibold'>
+        Registro vinculado à viagem principal de <strong class='text-slate-800'>${esc(normalizeName(main.owner))}</strong>. Ao editar, todos os participantes do grupo são atualizados juntos.
+      </div>
+    `:''}
     <div class='grid grid-cols-2 gap-3 mb-4'>
       <div class='bg-slate-50 border border-slate-100 rounded-lg p-3'><p class='lbl'>Ida</p><p class='text-sm font-bold text-slate-800'>${fmt(t.startDate)} ${t.startTime||''}</p></div>
       <div class='bg-slate-50 border border-slate-100 rounded-lg p-3'><p class='lbl'>Retorno</p><p class='text-sm font-bold text-slate-800'>${fmt(t.endDate)} ${t.endTime||''}</p></div>
     </div>
-    ${getTripTravelers(t).length ? `
+    ${inGroup ? `
       <div class='mb-4'>
         <p class='lbl'>Viajantes (${getTripParticipants(t).length})</p>
         <div class='flex flex-wrap gap-1.5'>${renderParticipantsChips(t, true)}</div>
@@ -1723,18 +1903,18 @@ function openTripDetails(id){
     ${t.description?`<p class='lbl'>Descrição</p><p class='text-sm text-slate-600 whitespace-pre-wrap mb-4'>${esc(t.description)}</p>`:''}
     ${sameDayTrips.length > 2 ? `
       <div class='mb-4 p-3 bg-emerald-50/80 border border-emerald-200 rounded-xl flex items-center justify-between gap-2 text-xs'>
-        <span class='text-emerald-800 font-bold'>📅 Há ${sameDayTrips.length} pessoas viajando nesta data.</span>
+        <span class='text-emerald-800 font-bold'>📅 Há ${sameDayTrips.length} registros de viagem nesta data.</span>
         <button type='button' onclick="closeModal('details-modal');openDayTripsModal('${t.startDate}')" class='btn btn-g text-xs py-1.5 px-3 font-bold shadow-xs'>
           Ver todas do dia &rarr;
         </button>
       </div>
     ` : ''}
     <div class='border-t border-slate-100 pt-4 flex flex-wrap gap-2 items-center'>
-      ${r?`<button onclick="viewReport('${r.tripId||r.id}')" class='btn btn-o'>Ver relatório</button>`:''}
+      ${r?`<button onclick="viewReport('${reportTripId}')" class='btn btn-o'>Ver relatório</button>`:''}
       ${canEdit(t)?`
-        <button onclick="openReportModal('${id}')" class='btn btn-g'>${r?'Editar relatório':'Preencher relatório'}</button>
-        <button onclick="editTrip('${id}')" class='btn btn-o'>Editar</button>
-        <button onclick="deleteTrip('${id}')" class='btn border border-red-200 text-red-500 hover:bg-red-50'>Excluir</button>
+        <button onclick="openReportModal('${reportTripId}')" class='btn btn-g'>${r?'Editar relatório':'Preencher relatório'}</button>
+        <button onclick="editTrip('${t.id}')" class='btn btn-o'>${inGroup?'Editar grupo':'Editar'}</button>
+        <button onclick="deleteTrip('${t.id}')" class='btn border border-red-200 text-red-500 hover:bg-red-50'>${isComp?'Remover desta viagem':'Excluir'}</button>
       `:`<span class='text-xs text-slate-400 italic'>Somente ${esc(normalizeName(t.owner))} pode editar esta viagem.</span>`}
     </div>
   `;
@@ -1742,7 +1922,7 @@ function openTripDetails(id){
 }
 
 function editTrip(id){
-  const t=trips.find(x=>x.id===id);
+  const t=getEffectiveTripById(id);
   if(!canEdit(t)) return;
   closeModal('details-modal');
   closeModal('day-trips-modal');
@@ -1750,33 +1930,95 @@ function editTrip(id){
 }
 
 async function persistTripDeletion(id){
+  const target=getEffectiveTripById(id);
+  if(!target) return;
   _localMutationVersion++;
-  reports.filter(r=>(r.tripId===id||r.id===id)).forEach(r=>[...(r.photos||[]),...(r.attachments||[])].forEach(f=>{if(f.id)delFile(f.id)}));
-  const nt=trips.filter(x=>x.id!==id);
-  const nr=reports.filter(r=>r.tripId!==id&&r.id!==id);
-  const deletedAt=new Date().toISOString();
-  recordLocalTombstone(KEY_DELETED_TRIPS,id,deletedAt);
-  recordLocalTombstone(KEY_DELETED_REPORTS,id,deletedAt);
+  const nowIso=new Date().toISOString();
+
+  if(isCompanionTrip(target)){
+    // Remove apenas este acompanhante e atualiza a lista travelers do restante do grupo
+    const main=getGroupMainTrip(target);
+    const compName=normalizeName(target.owner);
+    const remainingTravelers=getTripTravelers(main).filter(n=>n!==compName);
+    const delIds=[target.id];
+    const updatedGroupTrips=getGroupLinkedTrips(main)
+      .filter(x=>x.id!==target.id)
+      .map(x=>({...x,travelers:remainingTravelers,updatedAt:nowIso}));
+
+    reports.filter(r=>(r.tripId===target.id||r.id===target.id)).forEach(r=>[...(r.photos||[]),...(r.attachments||[])].forEach(f=>{if(f.id)delFile(f.id)}));
+    recordLocalTombstone(KEY_DELETED_TRIPS,target.id,nowIso);
+    recordLocalTombstone(KEY_DELETED_REPORTS,target.id,nowIso);
+    const updMap=new Map(updatedGroupTrips.map(u=>[u.id,u]));
+    trips=trips.filter(x=>x.id!==target.id).map(x=>updMap.get(x.id)||x);
+    reports=reports.filter(r=>r.tripId!==target.id&&r.id!==target.id);
+    save(KEY_TRIPS,trips);
+    save(KEY_REPORTS,reports);
+    refresh();
+
+    const delTombs=delIds.map(did=>({id:did,deletedAt:nowIso}));
+    const syncRes=await syncAllToServer(updatedGroupTrips,[],delTombs,delTombs);
+    if(syncRes&&syncRes.success&&syncRes.db?.lastUpdated){
+      _lastServerUpdated=syncRes.db.lastUpdated;
+    }else if(!syncRes||!syncRes.success){
+      setPendingLocalSync(true);
+    }
+    return;
+  }
+
+  // Viagem principal: exclui o registro principal e todos os acompanhantes vinculados
+  const gid=getTripGroupId(target);
+  const delIds=[...new Set([
+    target.id,
+    ...getGroupLinkedTrips(target).map(x=>x.id),
+    ...getTripTravelers(target).map(n=>makeCompanionTripId(gid,n))
+  ])];
+  const delSet=new Set(delIds);
+
+  reports.filter(r=>delSet.has(r.tripId)||delSet.has(r.id)).forEach(r=>[...(r.photos||[]),...(r.attachments||[])].forEach(f=>{if(f.id)delFile(f.id)}));
+  const nt=trips.filter(x=>!delSet.has(x.id));
+  const nr=reports.filter(r=>!delSet.has(r.tripId)&&!delSet.has(r.id));
+  delIds.forEach(did=>{
+    recordLocalTombstone(KEY_DELETED_TRIPS,did,nowIso);
+    recordLocalTombstone(KEY_DELETED_REPORTS,did,nowIso);
+  });
   save(KEY_TRIPS,nt);
   save(KEY_REPORTS,nr);
   trips=nt;
   reports=nr;
   refresh();
 
-  const serverRes=await deleteTripOnServer(id);
-  if(!serverRes||!serverRes.success){
+  const delTombs=delIds.map(did=>({id:did,deletedAt:nowIso}));
+  const serverRes=delIds.length===1
+    ? await deleteTripOnServer(target.id)
+    : await syncAllToServer([],[],delTombs,delTombs);
+  if(serverRes&&serverRes.success&&serverRes.db?.lastUpdated){
+    _lastServerUpdated=serverRes.db.lastUpdated;
+  }else if(!serverRes||!serverRes.success){
     setPendingLocalSync(true);
   }
 }
 
+function getDeleteConfirmMessage(t){
+  if(!t) return '';
+  if(isCompanionTrip(t)){
+    const main=getGroupMainTrip(t);
+    return `Remover ${normalizeName(t.owner)} desta viagem para ${t.title}? (A viagem principal de ${normalizeName(main.owner)} e dos demais participantes será mantida.)`;
+  }
+  const comps=getTripTravelers(t);
+  if(comps.length>0){
+    return `Excluir a viagem para ${t.title} e os registros vinculados de ${comps.join(', ')}?`;
+  }
+  return `Excluir a viagem para ${t.title}?`;
+}
+
 async function deleteTrip(id){
-  const t=trips.find(x=>x.id===id);
-  if(!canEdit(t)||!confirm('Excluir a viagem para '+t.title+'?')) return;
+  const t=getEffectiveTripById(id);
+  if(!canEdit(t)||!confirm(getDeleteConfirmMessage(t))) return;
   try{
     closeModal('details-modal');
     closeModal('day-trips-modal');
     await persistTripDeletion(id);
-    showToast('Viagem excluída.');
+    showToast(isCompanionTrip(t)?'Acompanhante removido da viagem.':'Viagem excluída.');
   }catch(err){
     console.error(err);
     alert('Não foi possível excluir a viagem.');
@@ -1785,7 +2027,7 @@ async function deleteTrip(id){
 
 /* ===== MODAL DE VIAGENS DO DIA (QUANDO HÁ MÚLTIPLAS PESSOAS) ===== */
 function openDayTripsModal(iso){
-  const dayTrips = trips.filter(t => inRange(t, iso));
+  const dayTrips = getEffectiveTrips().filter(t => inRange(t, iso));
   if(!dayTrips.length){
     openTripModal(null, iso);
     return;
@@ -1809,8 +2051,11 @@ function openDayTripsModal(iso){
   if(listEl){
     listEl.innerHTML = sorted.map(t => {
       const c = colorFor(t.owner);
-      const rep = reports.find(r => (r.tripId === t.id || r.id === t.id));
+      const gid = getTripGroupId(t);
+      const rep = reports.find(r => (r.tripId === t.id || r.id === t.id)) || reports.find(r => (r.tripId === gid || r.id === gid));
       const isOwner = normalizeName(t.owner) === currentUser;
+      const inGroup = isGroupTrip(t);
+      const isComp = isCompanionTrip(t);
 
       return `
         <div class='bg-white border border-slate-200 hover:border-slate-300 rounded-xl p-4 shadow-sm transition-all flex flex-col gap-3' style='border-left: 5px solid ${c};'>
@@ -1823,6 +2068,7 @@ function openDayTripsModal(iso){
                 <div class='flex items-center gap-2 flex-wrap'>
                   <p class='text-sm font-extrabold text-slate-800 leading-tight'>${esc(normalizeName(t.owner))}</p>
                   ${isOwner ? `<span class='text-[10px] bg-emerald-50 text-emerald-700 border border-emerald-200 rounded px-1.5 py-0.5 font-bold'>Você</span>` : ''}
+                  ${inGroup ? `<span class='text-[10px] bg-[#007A33]/10 text-[#007A33] border border-[#007A33]/20 rounded px-1.5 py-0.5 font-bold'>Grupo • ${getTripParticipants(t).length}</span>` : ''}
                 </div>
                 <p class='text-xs font-bold text-slate-600 flex items-center gap-1 mt-0.5'>
                   <span class='text-slate-400'>Destino:</span>
@@ -1844,9 +2090,9 @@ function openDayTripsModal(iso){
             </div>
           </div>
 
-          ${getTripTravelers(t).length ? `
+          ${inGroup ? `
             <div class='text-xs bg-slate-50/70 rounded-lg p-2 border border-slate-100'>
-              <span class='text-[10px] font-bold uppercase text-slate-400 block mb-1.5'>Viajantes (${getTripParticipants(t).length})</span>
+              <span class='text-[10px] font-bold uppercase text-slate-400 block mb-1.5'>Viajando juntos (${getTripParticipants(t).length})</span>
               <div class='flex flex-wrap gap-1.5'>${renderParticipantsChips(t, true)}</div>
             </div>
           ` : ''}
@@ -1863,10 +2109,10 @@ function openDayTripsModal(iso){
               👁️ Detalhes
             </button>
             <button type='button' onclick="editTripFromDay('${t.id}')" class='btn btn-g text-xs py-1.5 px-3.5 flex items-center gap-1 font-bold shadow-xs'>
-              ✏️ Editar viagem
+              ✏️ ${inGroup?'Editar grupo':'Editar viagem'}
             </button>
             <button type='button' onclick="deleteTripFromDay('${t.id}', '${iso}')" class='btn border border-red-200 text-red-500 hover:bg-red-50 text-xs py-1.5 px-2.5 flex items-center gap-1'>
-              🗑️ Excluir
+              🗑️ ${isComp?'Remover':'Excluir'}
             </button>
           </div>
         </div>
@@ -1886,7 +2132,7 @@ function openDayTripsModal(iso){
 }
 
 function editTripFromDay(id){
-  const t = trips.find(x => x.id === id);
+  const t = getEffectiveTripById(id);
   if(!t) return;
   closeModal('day-trips-modal');
   openTripModal(t);
@@ -1898,13 +2144,13 @@ function openTripDetailsFromDay(id){
 }
 
 async function deleteTripFromDay(id, iso){
-  const t = trips.find(x => x.id === id);
-  if(!t || !confirm('Excluir a viagem para ' + t.title + ' (' + normalizeName(t.owner) + ')?')) return;
+  const t = getEffectiveTripById(id);
+  if(!t || !confirm(getDeleteConfirmMessage(t))) return;
   try{
     await persistTripDeletion(id);
-    showToast('Viagem excluída.');
+    showToast(isCompanionTrip(t)?'Acompanhante removido da viagem.':'Viagem excluída.');
 
-    const remaining = trips.filter(x => inRange(x, iso));
+    const remaining = getEffectiveTrips().filter(x => inRange(x, iso));
     if(remaining.length > 0){
       openDayTripsModal(iso);
     } else {
@@ -2857,7 +3103,7 @@ function renderSummary(){
   let totalViagens=0;
 
   const rows=TEAM.map(u=>{
-    const mine=trips.filter(t=>normalizeName(t.owner)===u.name&&t.startDate<=last&&(t.endDate||t.startDate)>=first);
+    const mine=getEffectiveTrips().filter(t=>normalizeName(t.owner)===u.name&&t.startDate<=last&&(t.endDate||t.startDate)>=first);
     let dias=0; const locais={};
     mine.forEach(t=>{
       const a=t.startDate>first?t.startDate:first, b=(t.endDate||t.startDate)<last?(t.endDate||t.startDate):last;
