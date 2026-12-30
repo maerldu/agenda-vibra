@@ -1460,9 +1460,7 @@ function renderCalendar(){
       chip.title=inGroup
         ? `${normalizeName(t.owner)} (grupo: ${allNames.join(', ')}) - ${t.title}`
         : `${normalizeName(t.owner)} - ${t.title} (clique para ver detalhes/editar)`;
-      const label=inGroup
-        ? `${esc(firstName(t.owner))} · ${esc(t.title)}`
-        : `${iso===t.startDate&&t.startTime?t.startTime+' ':''}${esc(t.title)}`;
+      const label=`${esc(firstName(t.owner))} · ${esc(t.title)}`;
       chip.innerHTML=`<span class='truncate'>${label}</span><span class='flex items-center gap-0.5 shrink-0'>${inGroup?`<span class='text-[8px] opacity-90' title='Viagem em grupo'>👥</span>`:''}${hasRep?'<span class="text-[8px]" title="Relatório preenchido">📄</span>':''}</span>`;
       chip.onclick=e=>{e.stopPropagation();openTripDetails(t.id)};
       wrap.appendChild(chip);
